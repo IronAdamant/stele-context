@@ -473,3 +473,122 @@ fn git_indexes_prove_unchanged_files_without_reading_them() {
         .unwrap();
     assert_eq!(fresh.slots[0].counts, (1, 2, 1));
 }
+
+/// 2.6, report 3.10: a real `git worktree add` on a branch where one symbol
+/// exists only on the branch and one was deleted there. find_definition and
+/// find_references with the worktree answer for the branch, the main index
+/// still answers for main, and the fresh worktree's unchanged files are
+/// proven from the git indexes rather than read. Skipped without git.
+#[test]
+fn a_real_git_worktree_branch_adds_and_deletes_symbols() {
+    use std::process::Command;
+    let git = |dir: &Path, args: &[&str]| -> bool {
+        Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .is_ok_and(|out| out.status.success())
+    };
+    let root = crate::test_dir("overlay-realgit");
+    let main = root.join("main");
+    let wt = root.join("wt");
+    fs::create_dir_all(main.join("src")).unwrap();
+    if !git(&main, &["init", "-q", "-b", "main"]) {
+        eprintln!("git not available: skipped");
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+    for (key, value) in [
+        ("user.name", "t"),
+        ("user.email", "t@example.com"),
+        ("core.autocrlf", "false"),
+    ] {
+        assert!(git(&main, &["config", key, value]));
+    }
+    fs::write(
+        main.join("src/a.rs"),
+        "pub fn kept() -> u32 {\n    1\n}\n\npub fn doomed() -> u32 {\n    2\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        main.join("src/b.rs"),
+        "pub fn caller() -> u32 {\n    kept() + doomed()\n}\n",
+    )
+    .unwrap();
+    for at in 0..20 {
+        fs::write(
+            main.join(format!("src/f{at}.rs")),
+            format!("pub fn filler_{at}() {{}}\n"),
+        )
+        .unwrap();
+    }
+    assert!(git(&main, &["add", "-A"]));
+    assert!(git(&main, &["commit", "-q", "-m", "main"]));
+    let mut base = Engine::open_at(main.clone(), main.join(".stele-context")).unwrap();
+    base.index(&["src".to_string()], false).unwrap();
+    assert!(git(
+        &main,
+        &["worktree", "add", "-q", "-b", "lane", wt.to_str().unwrap()]
+    ));
+    // On the branch: lane_only is new, doomed is gone.
+    fs::write(wt.join("src/a.rs"), "pub fn kept() -> u32 {\n    1\n}\n").unwrap();
+    fs::write(
+        wt.join("src/c.rs"),
+        "pub fn lane_only() -> u32 {\n    3\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        wt.join("src/b.rs"),
+        "pub fn caller() -> u32 {\n    kept() + lane_only()\n}\n",
+    )
+    .unwrap();
+    assert!(git(&wt, &["add", "-A"]));
+    assert!(git(&wt, &["commit", "-q", "-m", "lane"]));
+
+    let tree = wt.display().to_string();
+    let mut overlays = Overlays::new();
+    let (added, ran) = overlays
+        .run(&mut base, &tree, |engine| {
+            engine.find_definition("lane_only")
+        })
+        .unwrap();
+    assert_eq!(count(&added), 1, "{}", json::to_string(&added));
+    assert_eq!(paths(&added, "definitions"), vec!["src/c.rs".to_string()]);
+    assert_eq!(ran.overlay_files, 3, "a.rs, b.rs and c.rs differ from main");
+    // The 20 unchanged files of the fresh worktree were proven, not read.
+    let (proven, read, _) = overlays.slots[0].counts;
+    assert!(proven >= 20, "proven {proven}, read {read}");
+    assert!(read <= 3, "proven {proven}, read {read}");
+    let (deleted, _) = overlays
+        .run(&mut base, &tree, |engine| engine.find_definition("doomed"))
+        .unwrap();
+    assert_eq!(count(&deleted), 0, "{}", json::to_string(&deleted));
+    let (refs, _) = overlays
+        .run(&mut base, &tree, |engine| {
+            engine.find_references_with("lane_only", &crate::engine::RefOptions::default())
+        })
+        .unwrap();
+    assert_eq!(
+        paths(&refs, "references"),
+        vec!["src/b.rs".to_string()],
+        "{}",
+        json::to_string(&refs)
+    );
+    let (gone, _) = overlays
+        .run(&mut base, &tree, |engine| {
+            engine.find_references_with("doomed", &crate::engine::RefOptions::default())
+        })
+        .unwrap();
+    assert_eq!(crate::store::string_field(&gone, "verdict"), "not_found");
+    assert!(paths(&gone, "references").is_empty());
+    // Main still has doomed and not lane_only.
+    assert_eq!(count(&base.find_definition("doomed")), 1);
+    assert_eq!(count(&base.find_definition("lane_only")), 0);
+    drop(base);
+    let _ = git(
+        &main,
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    );
+    let _ = fs::remove_dir_all(&root);
+}
