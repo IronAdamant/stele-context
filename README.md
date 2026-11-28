@@ -21,7 +21,7 @@ Everything runs offline. Stele does not bundle a model and never calls one; Tier
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/IronAdamant/stele-context/v2.5.0/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/IronAdamant/stele-context/v2.6.0/scripts/install.sh | sh
 ```
 
 On Windows run `scripts/install.ps1`, or download `stele-context-<target>` from the [releases](https://github.com/IronAdamant/stele-context/releases). From source: `cargo build --release` (Rust 1.89+). The binaries are `stele-context` and `stele-context-mcp`.
@@ -57,7 +57,7 @@ Every MCP tool is in one group. `core` is always on; the others can be switched 
 | Group | Tools (lite, then the extra ones in standard/full) | Overlaps with |
 |---|---|---|
 | `core` | doctor, map, get_context, detect_modality, get_supported_formats; environment_check, clean_bytecache, batch, stats, project_brief | always on |
-| `index` | index, remove, detect_changes; history, prune_history, get_chunk_history, stale_chunks | |
+| `index` | index, job_status, remove, detect_changes; history, prune_history, get_chunk_history, stale_chunks | |
 | `search` | search, search_text, agent_grep, query, get_search_history, get_session_read_files | |
 | `symbols` | find_definition, find_references, impact_radius, coupling, register_dynamic_symbols, remove_dynamic_symbols; rebuild_symbols, get_dynamic_symbols | |
 | `embeddings` | llm_embed, bulk_store_summaries, enrichment_plan; bulk_store_embeddings, store_semantic_summary, store_embedding | |
@@ -79,7 +79,7 @@ The agent picks the groups for a project in its AGENTS.md (see [Choosing groups]
 - A hidden tool is absent from `tools/list`; calling it anyway returns `isError` with the line to change, e.g. `tool "document_lock" is disabled (group "locks") by STELE_DISABLE; remove "locks" from it to enable`.
 - `initialize` instructions (and `doctor`, when anything is hidden) carry one line with the groups that are on and off.
 
-`tools/list` size with everything on, then with `locks`, `notes` or `messages` off: lite 9,982 / 9,530 / 9,402 bytes (no `messages` in lite); standard 13,982 / 13,318 / 13,148 / 13,671; full 18,367 / 16,038 / 15,659 / 18,056. In 2.4 the everything-on sizes were 9,732, 13,732 and 18,117 bytes: the `worktree_root` arguments and the when-to-use descriptions added about 1.1 KB to each.
+`tools/list` size in 2.6 with everything on: lite 10,307 bytes (`job_status` and the `readOnlyHint` annotations added about 360). In 2.5, with everything on, then with `locks`, `notes` or `messages` off: lite 9,982 / 9,530 / 9,402 bytes (no `messages` in lite); standard 13,982 / 13,318 / 13,148 / 13,671; full 18,367 / 16,038 / 15,659 / 18,056. In 2.4 the everything-on sizes were 9,732, 13,732 and 18,117 bytes: the `worktree_root` arguments and the when-to-use descriptions added about 1.1 KB to each.
 
 ## Choosing groups
 
@@ -108,11 +108,35 @@ To keep only a few groups instead, list them: `stele: tools search, symbols` (`c
 
 Stele checks the file's size and mtime on every request. When an edit changes the tool list it sends `notifications/tools/list_changed` and the client refetches the list; no restart. A line with an unknown name, or one that tries to switch off `core`, is ignored and reported as a warning in the `initialize` instructions and `doctor`. An env var beats the matching line: `STELE_TOOLS` replaces `stele: tools`, `STELE_DISABLE` replaces `stele: disable`.
 
+## An empty index, index jobs and `ready` (2.6)
+
+Stele never answers a lookup from an empty index as if it were a real one. The first lookup on an index with no documents starts indexing the project's source folders (the top-level folders that hold a file git tracks with a programming-language extension; the whole project without git) and waits up to 10 seconds (`STELE_FIRST_INDEX_WAIT_SECONDS`). A small project is indexed by then and the lookup answers, with `index_built` saying so. On a large one the reply is an error:
+
+```json
+{"error": "The index is being built (job index-4120-1: 373/1019 files, 10 s), so find_definition cannot answer yet; an answer now would miss files.",
+ "status": "building", "job_id": "index-4120-1",
+ "next": "job_status job_id=\"index-4120-1\" waits until it ends (call it once); then call find_definition again."}
+```
+
+While a build runs, every tool that reads the store answers that way at once. A lookup about a path the index does not cover says so and gives the `index` call for it; `get_context` on a file not yet indexed indexes it first. "Not found" only means "indexed, and not there", and its `guidance` says which folders were searched.
+
+`index` is a job too. It blocks until it ends by default and returns the index result with `job_id`, `status`, a one-line `summary` and `progress`. Pass `waitSeconds` to return early; `job_status {"job_id": ..., "waitSeconds": ...}` then waits until the job ends (or, with `waitSeconds: 0`, reads its progress at once). Call it once; do not poll. A job stops at its time limit (`STELE_JOB_LIMIT_SECONDS`, default 6 hours) or when the server shuts down, and saves what it indexed, so the next `index` skips those files. `paths` defaults to the source folders.
+
+`stele-context ready --json` prints one line and exits 0, run with the project as the working directory and the server's environment:
+
+```json
+{"tool":"stele","version":"2.6.0","ready":false,"state":"building","summary":"Index job index-4120-1 running: 340/1019 files, started 10 s ago.","fix":"job_status job_id=\"index-4120-1\""}
+```
+
+`state` is `missing`, `empty`, `building`, `stale` (git HEAD moved since the index was built), `ready` or `damaged`. It reads two small files beside the store (`store/summary.json`, `store/job.json`), never the snapshot, so it answers in milliseconds. Without `--json` it prints the state, the summary and the fix as text. The MCP `doctor` gives the same state, summary and fix in a few lines; `doctor full=true` is the whole report.
+
+Behind Mem-Harness (`MEM_HARNESS=1`), hints name tools with `MEM_HARNESS_TOOL_PREFIX` (`stele_index`), standalone advice (an `mcp_config` block) is left out, and no hint names a tool the session has switched off.
+
 ## A short session
 
 ```text
-doctor                                    -> index health and next steps
-index {"paths": ["."]}                    -> chunks, symbols, keyword index
+doctor                                    -> ready or not, and the fix
+index {}                                  -> source folders; blocks until done
 query {"query": "how is auth checked", "session_id": "s1"}
 find_references {"symbol": "check_token"}
 get_context {"document_paths": ["src/auth.py"], "session_id": "s1"}
@@ -141,6 +165,7 @@ CLI output is JSON (`--human` for text).
 | Which scripts and docs name `X`? | `find_references`, `impact_radius` | `named_in`: files of other languages (Python scripts, Markdown, TOML) and string literals that name `X`, as a count per file and the first lines. The compiler never sees these |
 | What breaks if `X` changes? | `impact_radius` | Follows the symbol graph across files, plus `named_in` |
 | Where is the `Game` trait? | `search` | The chunk that defines the names in the query comes first |
+| What is in this 3,000-line file? | `map path=<file>` | Every definition in it with `start` and `end` lines, so you read only the lines you need |
 
 Use grep for other text in strings and comments, and for files outside the index.
 
@@ -164,6 +189,8 @@ When each agent works in its own worktree but the MCP server runs in the main ch
 ```text
 find_references {"symbol": "game_frame", "worktree_root": "/repo/.claude/worktrees/lane-a"}
 ```
+
+To set the worktree once for a session, start the server with `STELE_WORKTREE_ROOT=<absolute path>`; a call's own `worktree_root` still wins.
 
 Stele answers from the main index plus an in-memory overlay of the files that differ in that worktree: new and changed files are re-indexed, deleted ones vanish. Every call re-checks the tree by size and mtime (then the two checkouts' git indexes, then the content hash), so the answer is as current as grep, and nothing is written to the main index. The first call on a fresh worktree of a 1,600-file project takes under a second; later calls about 0.1 s. Replies add `"worktree"` and `"overlay_files"` (files that differ from main). A server started inside a worktree that has no index of its own does this by itself.
 

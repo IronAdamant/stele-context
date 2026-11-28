@@ -72,7 +72,7 @@ Default MCP mode is **lite** (`STELE_MCP_MODE=lite`): high-leverage tools only. 
 ### Cold-start ritual (start here)
 
 ```
-1. doctor                              → health, index age, next_steps, Tier-2 preview
+1. doctor                              → ready or not, and the fix (full=true: the report)
 2. query "..." --session-id S           -> universal entry (semantic + symbols + grep)
 3. agent_grep / find_definition|find_references as needed
 4. get_context --session-id S          → cached file text + trust/diff

@@ -10,6 +10,14 @@ Chronological record of development activity on Stele Context, maintained for LL
 - README `tools/list` sizes match the current lite, standard and full responses (9,982, 13,982 and 18,367 bytes with everything on).
 - `npm/stele-context/package.json` is `private`. No workflow publishes it. Install stays GitHub release binaries and `pip install stele-context` for 1.5.x.
 
+## 2026-11-29 - 2.6.0: an empty index, jobs, ready
+
+- `src/mcp/jobs.rs`: one index job at a time, a thread with its own `Engine` on the same storage. The server's engine releases the store while it waits (`Jobs::wait`), and takes it back only after the job ended: taking it while the job holds it waits for the whole build. `busy_answer` answers "building" for every store tool while a job (or another process's fresh heartbeat) runs, before the store is touched.
+- `src/engine/progress.rs`: the counter and stop flag `Engine::index` ticks per file; a stopped index skips `drop_unseen` and saves what it did. `store/job.json` is the heartbeat (once a second; fresh for 30 s). `source_folders` reads `.git/index` with `gitindex`.
+- `store/summary.json` is written at every `Store::save` (counts, newest `indexed_at`, `indexed_head`, top-level roots); `src/readiness.rs` reads it, `job.json` and `.git/HEAD` for `ready` and the short `doctor`.
+- `src/mcp/hints.rs`: `Hints::current` (env, the server's live groups or, in the CLI, the env lists and AGENTS.md) names tools with `MEM_HARNESS_TOOL_PREFIX` and says whether the session offers one. Every hint goes through it; `session_tests::every_hint_names_only_tools_the_session_has` walks them against each disabled group.
+- `get_relevant_kv` rebuilt a chunk's signature from its text when the hex field is empty (a store read back from disk never has it).
+
 ## 2026-11-15 - 2.5.0: fields and named_in
 
 - Rust struct, union and enum-variant fields are definitions (kind `field`, `container` the owner). `.name` not called is `field_access`; a field in a struct literal or pattern is `struct_field`. `symbols::RULES` is 2, so a 2.4 store re-extracts its Rust chunks once.
