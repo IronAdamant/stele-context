@@ -235,6 +235,9 @@ pub struct State {
     /// The version of the symbol rules the stored rows were extracted with
     /// (`symbols::RULES`). 0 is 2.3 and earlier.
     pub symbol_rules: i64,
+    /// The git commit the project was at when `index` last changed the
+    /// store (2.6), empty when unknown. `ready` compares it with HEAD.
+    pub indexed_head: String,
 }
 
 pub struct Store {
@@ -425,6 +428,11 @@ impl Store {
         }
         fs::rename(&tmp, &final_path).map_err(|err| format!("rename snapshot: {err}"))?;
         self.stamp = snapshot_stamp(&self.dir);
+        // 2.6: the counters `ready` reads instead of parsing the snapshot.
+        let _ = fs::write(
+            self.dir.join(SUMMARY_FILE),
+            json::to_string(&self.state.summary()),
+        );
         let mut line = json::to_string(&Value::object(vec![
             ("seq", Value::Int(self.state.seq as i64)),
             ("op", Value::string(op)),
@@ -467,7 +475,62 @@ impl Store {
     }
 }
 
+/// The small file beside the snapshot that `ready` reads (2.6).
+pub const SUMMARY_FILE: &str = "summary.json";
+
 impl State {
+    /// Counts, the newest index time, the commit the index was built at
+    /// and the top-level folders it covers: what `ready` needs, in a file
+    /// small enough to read on every call.
+    pub fn summary(&self) -> Value {
+        let latest = self
+            .documents
+            .iter()
+            .map(|doc| doc.indexed_at)
+            .fold(0.0, f64::max);
+        let mut roots: Vec<String> = Vec::new();
+        for doc in &self.documents {
+            let path = doc.path.replace('\\', "/");
+            let top = match path.split_once('/') {
+                Some((head, _)) => head.to_string(),
+                None => path.clone(),
+            };
+            if !roots.contains(&top) {
+                roots.push(top);
+            }
+        }
+        roots.sort();
+        Value::object(vec![
+            ("documents", Value::Int(self.documents.len() as i64)),
+            ("chunks", Value::Int(self.chunks.len() as i64)),
+            (
+                "symbols",
+                Value::Int((self.symbols.len() + self.dynamic.len()) as i64),
+            ),
+            ("edges", Value::Int(self.edges.len() as i64)),
+            (
+                "indexed_at",
+                if latest > 0.0 {
+                    Value::Float(latest)
+                } else {
+                    Value::Null
+                },
+            ),
+            (
+                "indexed_head",
+                if self.indexed_head.is_empty() {
+                    Value::Null
+                } else {
+                    Value::string(&self.indexed_head)
+                },
+            ),
+            (
+                "roots",
+                Value::Array(roots.into_iter().take(40).map(Value::String).collect()),
+            ),
+        ])
+    }
+
     fn to_json(&self) -> Value {
         Value::object(vec![
             ("version", Value::Int(1)),
@@ -520,6 +583,7 @@ impl State {
                 Value::string(if self.symbol_lines { "file" } else { "chunk" }),
             ),
             ("symbol_rules", Value::Int(self.symbol_rules)),
+            ("indexed_head", Value::string(&self.indexed_head)),
             (
                 "chunk_history",
                 Value::Array(self.chunk_history.iter().map(ChunkHist::to_json).collect()),
@@ -725,6 +789,7 @@ impl State {
                 Some(Value::Int(number)) => *number,
                 _ => 0,
             },
+            indexed_head: string_field(value, "indexed_head"),
         }
     }
 }
@@ -1171,6 +1236,11 @@ pub fn int_field(value: &Value, key: &str) -> i64 {
         Some(Value::Int(number)) => *number,
         _ => 0,
     }
+}
+
+/// One field of a JSON object.
+pub fn field_of<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    field(value, key)
 }
 
 fn opt_string_field(value: &Value, key: &str) -> Option<String> {

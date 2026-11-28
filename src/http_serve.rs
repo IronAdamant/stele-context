@@ -211,7 +211,7 @@ fn call(engine: &std::sync::Mutex<Engine>, body: &str) -> (u16, Value) {
             if let Some(hint) = hint {
                 if let Value::Object(fields) = &mut result {
                     if !fields.iter().any(|(key, _)| key == "hint") {
-                        fields.push(("hint".to_string(), Value::string(hint)));
+                        fields.push(("hint".to_string(), Value::string(&hint)));
                     }
                 }
                 pairs.push(("result".to_string(), result));

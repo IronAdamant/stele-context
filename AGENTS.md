@@ -16,7 +16,7 @@ The product on this branch is the Rust 2.0 binary. The old Python 1.x version li
 
 ## Orientation (start here)
 
-1. **`doctor`** — one screen: version, storage, `index_health`, `db_health`, `search_quality`, `next_steps`, `token_savings`, `enrichment_preview`, env issues, compact map preview.
+1. **`doctor`**: state (`ready`, `empty`, `building`, `stale`), a one-line summary and the fix, in a few lines (2.6). `doctor full=true` is the whole report: storage, `index_health`, `db_health`, `search_quality`, `next_steps`, `token_savings`, `enrichment_preview`, env issues, compact map preview.
 2. **`map`** — use `compact=true` for bounded token use.
 3. **`query`** — **universal entry point** for broad questions. It auto-enables `working_tree` when you pass `session_id` on a dirty repo, and auto-restricts `path_prefix` on large projects unless you ask globally.
 
@@ -28,6 +28,7 @@ Cold-start ritual (all on **MCP lite** by default):
 - **When Stele beats grep (2.4).** `find_definition` for "where is X defined" (definition rows only, `macro_rules!` and `pub(crate) fn` included); `find_references` for "who uses X" / "is X dead" (definition first, every code line that names X, a verdict); `impact_radius` for what a change breaks; `search` puts the defining chunk first. Grep for text in strings or comments.
 - **Fields and named_in (2.5).** `find_references` covers Rust struct and enum-variant fields: the definition (kind `field`, `owner`), reads and writes (`field_access`, `struct_field`, `write: true`), grouped by the type where the line names it (`self.x` in `impl T`, `T { x }`); other receivers are `name_only` (no type inference; macro-generated fields are not seen). `owner=T` keeps one type; field and mention rows cap at 50 (`full=true` for all). `find_references` and `impact_radius` add `named_in`: other-language files (scripts, docs) and string literals that name the symbol, which the compiler never sees. Skipped for short or plain-word names (`named_in=true` scans anyway).
 - **Worktrees (2.4).** In a git worktree, pass `worktree_root=<absolute path>` to read tools (CLI `--worktree`): main index plus an overlay of the files that differ, re-checked every call. Replies add `worktree` and `overlay_files`.
+- **Empty index, jobs, outline (2.6).** An empty index is never answered from: the first lookup starts indexing the source folders and answers within 10 s, or returns `isError` with `status: "building"` and a `job_id`; call `job_status job_id=...` once (it waits until the job ends), then ask again. A path outside the index is reported with the `index` call that adds it. `index` blocks until done by default; `waitSeconds` returns early with a `job_id`. `map path=<file>` lists that file's definitions with `start`/`end` lines: read those lines, not the whole file. `STELE_WORKTREE_ROOT` sets the worktree once for a session. Behind Mem-Harness, hints carry `MEM_HARNESS_TOOL_PREFIX` and never name a switched-off tool.
 
 - **Start with `query`** for any broad natural-language question; it merges semantic search, symbol graph, and text grep into one result list.
 - **Compact by default (2.2).** Tools that can run long answer briefly: `find_definition` gives the `signature` line and a short `preview` (pass `full=true` for the chunk text), `search` returns previews (`compact=false` for text), `index` reports counts, `map` lists the 50 largest documents. Ask for more only when you need it.
@@ -145,7 +146,7 @@ bash scripts/fetch_corpora.sh
   --binary target/release/stele-context --group b1 --runs 10 --check-floor
 ```
 
-`stele-context` prints JSON by default (`--human` for text). `--version` prints `stele-context 2.5.0`. `stele-context serve-mcp` speaks newline JSON-RPC. Lite lists 25 tools, standard 43, full 61. Full mode runs the 18 old singleton names by routing them to the current tools.
+`stele-context` prints JSON by default (`--human` for text). `--version` prints `stele-context 2.6.0`. `stele-context serve-mcp` speaks newline JSON-RPC. Lite lists 26 tools, standard 44, full 62. `stele-context ready --json` prints one line: is the index ready, and the fix (2.6). Full mode runs the 18 old singleton names by routing them to the current tools.
 
 Fixture goldens live in `parity/goldens/`. `cargo test` checks chunks and symbols against `fixtures.json`. `bash scripts/fetch_corpora.sh` fills `parity/.cache` so the rich 13.9.4 and flask 3.1.0 round-trip tests run. Historical timings are `bench/baseline/` and `bench/rust-b1.json`.
 

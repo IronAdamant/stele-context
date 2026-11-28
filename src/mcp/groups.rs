@@ -30,6 +30,7 @@ const GROUPS: &[(&str, &[&str])] = &[
         "index",
         &[
             "index",
+            "job_status",
             "remove",
             "detect_changes",
             "history",
@@ -590,6 +591,7 @@ impl Surface {
         if !self.published {
             return;
         }
+        PUBLISHED.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut active) = ACTIVE.write() {
             *active = (self.selection.clone(), self.warnings.clone());
         }
@@ -621,6 +623,24 @@ pub(crate) fn active() -> Selection {
     ACTIVE
         .read()
         .map(|active| active.0.clone())
+        .unwrap_or(NOTHING)
+}
+
+/// True once an MCP server in this process published its surface.
+static PUBLISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The tool groups this session runs with (2.6, for hints): the server's
+/// live selection inside `serve-mcp`; elsewhere (the CLI's `ready` and
+/// `doctor`, which run with the server's environment) the env lists and
+/// the AGENTS.md block of `project`. A bad env value counts as nothing set.
+pub(crate) fn session_selection(project: &Path) -> Selection {
+    if PUBLISHED.load(std::sync::atomic::Ordering::SeqCst) {
+        return active();
+    }
+    let tools = std::env::var("STELE_TOOLS").ok();
+    let disable = std::env::var("STELE_DISABLE").ok();
+    Surface::with(project, tools.as_deref(), disable.as_deref())
+        .map(|surface| surface.selection)
         .unwrap_or(NOTHING)
 }
 

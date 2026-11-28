@@ -115,9 +115,14 @@ struct Server {
 
 impl Server {
     fn start(cwd: &Path) -> Server {
+        Server::start_with(cwd, &[])
+    }
+
+    fn start_with(cwd: &Path, envs: &[(&str, &str)]) -> Server {
         let mut child = Command::new(BINARY)
             .current_dir(cwd)
             .arg("serve-mcp")
+            .envs(envs.iter().copied())
             .env_remove("STELE_TOOLS")
             .env_remove("STELE_DISABLE")
             .env_remove("STELE_MCP_MODE")
@@ -263,13 +268,16 @@ fn bulk_store_summaries_has_a_valid_schema_and_descriptions_say_when() {
         "{listed}"
     );
     assert!(!listed.contains("object of chunk_id"), "{listed}");
-    assert!(listed.contains("Beats grep"), "{listed}");
+    assert!(listed.contains("Where is X defined?"), "{listed}");
     assert!(
         listed.contains(r#""worktree_root":{"type":"string"}"#),
         "{listed}"
     );
     let init = server.request("initialize", r#"{"protocolVersion":"2025-06-18"}"#);
-    assert!(init.contains("Stele beats grep for"), "{init}");
+    assert!(
+        init.contains("Where is X defined? find_definition"),
+        "{init}"
+    );
     assert!(init.contains("worktree_root"), "{init}");
 }
 
@@ -388,4 +396,57 @@ fn a_server_in_an_unindexed_worktree_uses_the_main_index() {
         .tree
         .join(".stele-context/store/snapshot.json")
         .exists());
+}
+
+/// 2.6 (report Part 11): `STELE_WORKTREE_ROOT` sets the worktree once for
+/// the server's session; read tools answer for it without `worktree_root`.
+#[test]
+fn worktree_root_can_be_set_once_for_the_session() {
+    let trees = Trees::new("wt-session");
+    std::fs::write(
+        trees.tree.join("src/added.rs"),
+        "pub fn added_for_session() -> u32 {\n    7\n}\n",
+    )
+    .unwrap();
+    let wt = trees.tree.display().to_string();
+    let mut server = Server::start_with(&trees.main, &[("STELE_WORKTREE_ROOT", wt.as_str())]);
+    let added = server.call("find_definition", r#"{"symbol":"added_for_session"}"#);
+    assert!(added.contains(r#""count":1"#), "{added}");
+    assert!(added.contains("\"worktree\":\""), "{added}");
+}
+
+/// 2.6 (C1, C2): `ready --json` answers one line with exit 0 on a project
+/// never indexed, and a CLI lookup there fails instead of finding nothing.
+#[test]
+fn ready_and_lookups_on_a_store_never_built() {
+    let trees = Trees::new("ready");
+    let storage = trees.main.join("elsewhere");
+    let run = |args: &[&str]| {
+        Command::new(BINARY)
+            .current_dir(&trees.main)
+            .args(args)
+            .env("STELE_CONTEXT_STORAGE_DIR", &storage)
+            .env_remove("MEM_HARNESS")
+            .env_remove("MEM_HARNESS_TOOL_PREFIX")
+            .env_remove("STELE_TOOLS")
+            .env_remove("STELE_DISABLE")
+            .output()
+            .expect("run")
+    };
+    let ready = run(&["ready", "--json"]);
+    assert_eq!(ready.status.code(), Some(0));
+    let line = String::from_utf8_lossy(&ready.stdout);
+    assert_eq!(line.trim().lines().count(), 1, "{line}");
+    assert!(line.starts_with(r#"{"tool":"stele","version":""#), "{line}");
+    assert!(
+        line.contains(r#""ready":false,"state":"missing""#),
+        "{line}"
+    );
+    let text = run(&["ready"]);
+    assert!(String::from_utf8_lossy(&text.stdout).starts_with("missing: "));
+    let lookup = run(&["find-definition", "retired_helper"]);
+    assert_ne!(lookup.status.code(), Some(0));
+    let out = String::from_utf8_lossy(&lookup.stdout);
+    assert!(out.contains("not_indexed"), "{out}");
+    assert!(out.contains("stele-context index"), "{out}");
 }

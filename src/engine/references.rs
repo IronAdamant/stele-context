@@ -219,7 +219,7 @@ impl Engine {
             (
                 "guidance",
                 if not_found {
-                    Value::string(super::query::guidance_empty(&self.symbol_index()))
+                    Value::string(super::query::guidance_empty(self, &self.symbol_index()))
                 } else {
                     Value::Null
                 },

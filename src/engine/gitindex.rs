@@ -53,6 +53,37 @@ pub fn git_dir(root: &Path) -> Option<PathBuf> {
     })
 }
 
+/// The commit HEAD names in the checkout at `root` (2.6), read from the
+/// git files without running git: a detached HEAD's id, or the branch's
+/// loose ref, or its line in `packed-refs`. `None` when there is no git
+/// directory or the ref cannot be found.
+pub fn head_commit(root: &Path) -> Option<String> {
+    let dir = git_dir(root)?;
+    let head = fs::read_to_string(dir.join("HEAD")).ok()?;
+    let head = head.trim();
+    let Some(name) = head.strip_prefix("ref:") else {
+        return (!head.is_empty()).then(|| head.to_string());
+    };
+    let name = name.trim();
+    let common = match fs::read_to_string(dir.join("commondir")) {
+        Ok(rel) => dir.join(rel.trim()),
+        Err(_) => dir.clone(),
+    };
+    for base in [&dir, &common] {
+        if let Ok(text) = fs::read_to_string(base.join(name)) {
+            let id = text.trim();
+            if !id.is_empty() {
+                return Some(id.to_string());
+            }
+        }
+    }
+    let packed = fs::read_to_string(common.join("packed-refs")).ok()?;
+    packed.lines().find_map(|line| {
+        let (id, rest) = line.split_once(' ')?;
+        (rest.trim() == name).then(|| id.to_string())
+    })
+}
+
 /// 32 for a repository with `extensions.objectFormat = sha256`, else 20.
 fn oid_len(git_dir: &Path) -> usize {
     let common = match fs::read_to_string(git_dir.join("commondir")) {
@@ -183,6 +214,11 @@ impl GitIndex {
             pos = pos.checked_add(8 + len)?;
         }
         Some(GitIndex { entries, written })
+    }
+
+    /// Every tracked path (`/` separated, from the checkout root).
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
     }
 
     /// The blob id git recorded for `key` (a `/` path from the checkout

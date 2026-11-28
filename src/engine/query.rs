@@ -1065,61 +1065,65 @@ impl Engine {
                 ]),
             ),
         ];
-        if total == 0 {
-            out.push((
-                "suggested_next".to_string(),
-                Value::Array(vec![
-                    Value::object(vec![
-                        ("action", Value::string("agent_grep")),
-                        (
-                            "detail",
-                            Value::string(
-                                "No hits — try agent_grep or search_text for exact tokens.",
-                            ),
-                        ),
-                    ]),
-                    Value::object(vec![
-                        ("action", Value::string("detect_changes")),
-                        (
-                            "detail",
-                            Value::string(
-                                "If files changed recently, run detect_changes / re-index.",
-                            ),
-                        ),
-                    ]),
-                    Value::object(vec![
-                        ("action", Value::string("enrich_tier2")),
-                        (
-                            "detail",
-                            Value::string(
-                                "For concept queries, check doctor.enrichment_preview and bulk_store_summaries.",
-                            ),
-                        ),
-                    ]),
-                ]),
-            ));
-        } else if total < 3.max(top_k / 2) {
-            out.push((
-                "suggested_next".to_string(),
-                Value::Array(vec![
-                    Value::object(vec![
-                        ("action", Value::string("agent_grep")),
-                        (
-                            "detail",
-                            Value::string(
-                                "Sparse results — confirm with agent_grep on key identifiers.",
-                            ),
-                        ),
-                    ]),
-                    Value::object(vec![
-                        ("action", Value::string("find_definition")),
-                        (
-                            "detail",
-                            Value::string("For symbols, use find_definition / find_references."),
-                        ),
-                    ]),
-                ]),
-            ));
+        // 2.6: the next calls, named as this session names them and only
+        // the ones it has.
+        let sparse = total > 0 && total < 3.max(top_k / 2);
+        if total == 0 || sparse {
+            let hints = crate::mcp::hints::Hints::current(&self.project_dir());
+            let mut next = Vec::new();
+            let mut step = |action: &str, detail: String| {
+                next.push(Value::object(vec![
+                    ("action", Value::string(hints.name(action))),
+                    ("detail", Value::string(detail)),
+                ]));
+            };
+            let grep = ["agent_grep", "search_text"]
+                .into_iter()
+                .find(|tool| hints.offers(tool));
+            if let Some(grep) = grep {
+                let detail = if total == 0 {
+                    format!("No hits; try {} for exact tokens.", hints.name(grep))
+                } else {
+                    format!(
+                        "Sparse results; confirm with {} on key identifiers.",
+                        hints.name(grep)
+                    )
+                };
+                step(grep, detail);
+            }
+            if total == 0 && hints.offers("detect_changes") {
+                step(
+                    "detect_changes",
+                    format!(
+                        "If files changed recently, run {}.",
+                        hints.name("detect_changes")
+                    ),
+                );
+            }
+            if total == 0 && hints.offers("enrichment_plan") && hints.offers("bulk_store_summaries")
+            {
+                step(
+                    "enrich_tier2",
+                    format!(
+                        "For concept queries, {} lists chunks worth a summary; store them with {}.",
+                        hints.name("enrichment_plan"),
+                        hints.name("bulk_store_summaries")
+                    ),
+                );
+            }
+            if sparse && hints.offers("find_definition") && hints.offers("find_references") {
+                step(
+                    "find_definition",
+                    format!(
+                        "For symbols, use {} / {}.",
+                        hints.name("find_definition"),
+                        hints.name("find_references")
+                    ),
+                );
+            }
+            if !next.is_empty() {
+                out.push(("suggested_next".to_string(), Value::Array(next)));
+            }
         }
         Ok(Value::Object(out))
     }
@@ -1208,7 +1212,7 @@ impl Engine {
             (
                 "guidance",
                 if count == 0 {
-                    Value::string(guidance_empty(&self.symbol_index()))
+                    Value::string(guidance_empty(self, &self.symbol_index()))
                 } else {
                     Value::Null
                 },
@@ -1943,7 +1947,15 @@ impl Engine {
             else {
                 continue;
             };
-            let stored = crate::store::decode_hex_sig(&chunk.signature);
+            // The snapshot does not keep a chunk's hex signature, so a store
+            // read back from disk has none (2.6: an index job's store is
+            // always read back, which showed it). It is the chunk text's
+            // signature: make it again.
+            let stored = if chunk.signature.is_empty() {
+                crate::store::decode_hex_sig(&crate::chunk::signature_f32_hex(&chunk.content))
+            } else {
+                crate::store::decode_hex_sig(&chunk.signature)
+            };
             let score = cosine_stored(&query_sig, &stored);
             scored.push((score, chunk));
         }
@@ -2468,15 +2480,40 @@ pub(super) fn language_of(path: &str) -> &'static str {
     }
 }
 
-pub(super) fn guidance_empty(index: &Value) -> String {
+/// What a lookup that found nothing tells the agent (2.6): where it looked,
+/// so "not found" reads as "indexed, and not there", and the next call,
+/// named as this session names it and only when the session has it.
+pub(super) fn guidance_empty(engine: &Engine, index: &Value) -> String {
+    let hints = crate::mcp::hints::Hints::current(&engine.project_dir());
     let status = crate::store::string_field(index, "status");
     let docs = crate::store::int_field(index, "indexed_documents");
     if status == "ready" {
-        "The symbol graph is populated but this name has no matches. The symbol may be absent from indexed files, not extracted (e.g. highly dynamic code), or spelled differently. Try search_text or agent_grep to confirm text occurrences.".to_string()
+        let roots = engine.indexed_roots();
+        let under = if roots.is_empty() {
+            String::new()
+        } else {
+            format!(" under {}", roots.join(", "))
+        };
+        let confirm = match (hints.offers("agent_grep"), hints.offers("search_text")) {
+            (true, _) => format!("confirm with {}", hints.name("agent_grep")),
+            (false, true) => format!("confirm with {}", hints.name("search_text")),
+            _ => "confirm with grep".to_string(),
+        };
+        format!(
+            "Not defined or used in the {docs} indexed files{under}. It may be spelled differently, made by a macro, or in a folder the index does not cover; {confirm}."
+        )
     } else if docs == 0 {
-        "No documents are indexed yet, so the symbol index is empty. Run index on project paths first, then rebuild_symbols if definitions and references stay empty.".to_string()
+        let paths = crate::engine::progress::source_folders(&engine.project_dir());
+        format!(
+            "Nothing is indexed yet, so this answer means nothing. Run {} first.",
+            hints.index_call(&paths)
+        )
     } else {
-        "Chunks are indexed but the symbol table is empty. Run index on source files you need for symbols, then rebuild_symbols to populate the graph.".to_string()
+        let roots = engine.indexed_roots();
+        format!(
+            "Files are indexed but no symbols were extracted from them. Run {} with force_reindex=true.",
+            hints.index_call(&roots)
+        )
     }
 }
 
@@ -2782,7 +2819,7 @@ for q in json.loads(sys.stdin.read()):
             "wicket yarrow route",
             "parseHTTPResponse and JSONHighlighter",
             "how does the HTMLParser handle _private_x2 names",
-            "ABC def GHIjkl MNO_pq r2d2 éclair_x",
+            "ABC def GHIjkl MNO_pq r2d2 Ã©clair_x",
             "the and for",
             "XMLHttpRequest URLs",
         ];

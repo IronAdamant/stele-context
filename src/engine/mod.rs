@@ -2,7 +2,7 @@
 //! Public methods take a project-relative path and honor mtime+size.
 
 mod fingerprint;
-mod gitindex;
+pub(crate) mod gitindex;
 mod migrate;
 mod name_variants;
 mod ops;
@@ -10,6 +10,7 @@ pub mod overlay;
 mod own_body;
 #[cfg(test)]
 mod parity_test;
+pub(crate) mod progress;
 mod python_mentions;
 mod query;
 mod references;
@@ -70,9 +71,55 @@ pub struct Engine {
     /// the worktree's changed files re-indexed. It writes no locks and
     /// sends no change notes; the base index and other agents never see it.
     overlay: bool,
+    /// An index job's counter and stop flag (2.6): `index` ticks it per
+    /// file and stops early when it says so.
+    progress: Option<std::sync::Arc<progress::Progress>>,
 }
 
 impl Engine {
+    /// Run the next `index` calls as this job.
+    pub(crate) fn attach_progress(&mut self, progress: std::sync::Arc<progress::Progress>) {
+        self.progress = Some(progress);
+    }
+
+    pub fn document_count(&self) -> usize {
+        self.store.state.documents.len()
+    }
+
+    /// The project root this engine indexes (its marker directory), else
+    /// its working directory.
+    pub fn project_dir(&self) -> PathBuf {
+        detect_project_root(&self.cwd).unwrap_or_else(|| self.cwd.clone())
+    }
+
+    /// True when some indexed document lies under `rel` (a file or folder,
+    /// relative to the project, `/` or `\` separated). `.` and empty are
+    /// the whole index.
+    pub fn covers(&self, rel: &str) -> bool {
+        let want = rel.replace('\\', "/");
+        let want = want.trim_start_matches("./").trim_end_matches('/');
+        if want.is_empty() || want == "." {
+            return !self.store.state.documents.is_empty();
+        }
+        self.store.state.documents.iter().any(|doc| {
+            let path = doc.path.replace('\\', "/");
+            path == want || path.starts_with(&format!("{want}/"))
+        })
+    }
+
+    /// The top-level folders the index holds documents under.
+    pub fn indexed_roots(&self) -> Vec<String> {
+        match crate::store::field_of(&self.store.state.summary(), "roots") {
+            Some(Value::Array(rows)) => rows
+                .iter()
+                .filter_map(|row| match row {
+                    Value::String(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
     pub fn open(storage_flag: Option<&Path>) -> Result<Engine, String> {
         let cwd = std::env::current_dir().map_err(|err| format!("cwd: {err}"))?;
         let root = detect_project_root(&cwd);
@@ -159,6 +206,7 @@ impl Engine {
             operations: 0,
             failures: 0,
             overlay: false,
+            progress: None,
         })
         .map(|mut engine| {
             if !engine.documents_only {
@@ -386,9 +434,20 @@ impl Engine {
     }
 
     pub fn index(&mut self, paths: &[String], force: bool) -> Result<Value, String> {
+        // 2.6: the commit the index is built at, for `ready`'s stale check.
+        let head = if self.overlay {
+            None
+        } else {
+            gitindex::head_commit(&self.project_dir())
+        };
+        let head_moved = head
+            .as_deref()
+            .is_some_and(|head| head != self.store.state.indexed_head);
         if self.documents_only && !force && !self.store.state.documents.is_empty() {
-            if let Some(result) = self.index_if_unchanged(paths)? {
-                return Ok(result);
+            if !head_moved {
+                if let Some(result) = self.index_if_unchanged(paths)? {
+                    return Ok(result);
+                }
             }
             self.store.reload_full()?;
             self.documents_only = false;
@@ -419,7 +478,19 @@ impl Engine {
                 )
             })
             .collect();
+        let progress = self.progress.clone();
+        if let Some(progress) = &progress {
+            progress.set_total(files.len());
+        }
+        let mut stopped: Option<String> = None;
         for (rel, abs) in &files {
+            if let Some(progress) = &progress {
+                if progress.should_stop() {
+                    stopped = progress.stopped();
+                    break;
+                }
+                progress.tick();
+            }
             seen.push(rel.clone());
             let meta = fs::metadata(abs).map_err(|err| format!("{rel}: {err}"))?;
             if !force {
@@ -447,9 +518,15 @@ impl Engine {
             ]));
         }
         let before = self.store.state.documents.len();
-        self.drop_unseen(paths, &seen);
+        // A job stopped early has not seen every file: nothing is dropped.
+        if stopped.is_none() {
+            self.drop_unseen(paths, &seen);
+        }
         let removed = before as i64 - self.store.state.documents.len() as i64;
-        if !indexed_rows.is_empty() || removed > 0 || force {
+        if let Some(head) = head.as_ref().filter(|_| stopped.is_none()) {
+            self.store.state.indexed_head = head.clone();
+        }
+        if !indexed_rows.is_empty() || removed > 0 || force || (head_moved && stopped.is_none()) {
             self.rebuild_bm25();
             // 1.5.2 locks what the server indexed for its agent. With no git
             // directory there is no shared coordination file, so the locks
@@ -485,14 +562,22 @@ impl Engine {
                 crate::locks::hold_shared(&self.cwd, &fresh, &self.server_agent, now_secs());
             }
         }
-        Ok(Value::object(vec![
+        let mut out = vec![
             ("indexed", Value::Array(indexed_rows)),
             ("skipped", Value::Array(skipped_rows)),
             ("errors", Value::Array(Vec::new())),
             ("conflicts", Value::Array(Vec::new())),
             ("total_chunks", Value::Int(total_chunks)),
             ("total_tokens", Value::Int(total_tokens)),
-        ]))
+        ];
+        if let Some(reason) = stopped {
+            out.push(("stopped", Value::string(reason)));
+            out.push((
+                "files_not_reached",
+                Value::Int((files.len() - seen.len()) as i64),
+            ));
+        }
+        Ok(Value::object(out))
     }
 
     pub fn detect(&mut self, scan_new: bool) -> Result<Value, String> {
@@ -865,7 +950,10 @@ impl Engine {
             ("chunk_store_status", Value::string("ready")),
             (
                 "seconds_since_last_index",
-                Value::Float(self.seconds_since_last_index()),
+                // 2.6: null on an index never built (not "0 seconds ago").
+                self.seconds_since_last_index()
+                    .map(Value::Float)
+                    .unwrap_or(Value::Null),
             ),
             ("alerts", Value::Array(Vec::new())),
         ])
@@ -1249,79 +1337,83 @@ impl Engine {
             (tier2_chunks as f64 / chunks as f64) * 100.0
         };
         let chunk_pct = (chunk_pct * 100.0).round() / 100.0;
-        let advice = if chunk_pct < 5.0 {
-            Some(
-                "Tier-2 coverage is critically low. Most semantic searches will fall back to BM25. Run llm_embed on representative chunks or populate semantic_summary fields to enable Tier-2 ranking.",
-            )
+        // 2.6: advice names only the tools this session has, as the agent
+        // sees them (MEM_HARNESS_TOOL_PREFIX).
+        let hints = crate::mcp::hints::Hints::current(&self.project_dir());
+        let tier2 = hints.offers("bulk_store_summaries") && hints.offers("enrichment_plan");
+        let advice = if !tier2 || chunks == 0 {
+            Value::Null
+        } else if chunk_pct < 5.0 {
+            Value::string(format!(
+                "Tier-2 coverage is {chunk_pct:.1}%: semantic search falls back to keyword (BM25) ranking. {} lists the chunks worth a summary; store summaries with {}.",
+                hints.name("enrichment_plan"),
+                hints.name("bulk_store_summaries")
+            ))
         } else if chunk_pct < 80.0 {
-            Some("below")
+            Value::string(format!(
+                "Tier-2 coverage is {chunk_pct:.1}%, below the 80% target for sharp semantic search. Summarize the rest with {}.",
+                hints.name("bulk_store_summaries")
+            ))
         } else {
-            None
-        };
-        let advice = match advice {
-            Some("below") => Value::string(format!(
-                "Tier-2 coverage is {chunk_pct:.1}% — below the 80% target for sharp semantic search. Run llm_embed or populate semantic_summary on the remaining chunks."
-            )),
-            Some(text) => Value::string(text),
-            None => Value::Null,
+            Value::Null
         };
         let ready = symbols > 0;
-        let mut health = self.index_health(chunks, symbols, ready);
-        if let Value::Object(pairs) = &mut health {
-            pairs.retain(|(key, _)| key != "latest_indexed_at");
-            pairs.push(("latest_indexed_at".to_string(), self.indexed_stamp()));
-            pairs.push((
-                "seconds_since_last_index".to_string(),
-                Value::Float(self.seconds_since_last_index()),
-            ));
-        }
+        let health = self.index_health(chunks, symbols, ready);
         let avg = if documents == 0 {
             0.0
         } else {
             (tokens as f64 / documents as f64 * 10.0).round() / 10.0
         };
-        let ritual = "doctor → query (session_id) → agent_grep / find_definition|find_references as needed → get_context (trust/diff) → detect_changes after edits";
-        let mut steps = vec![Value::object(vec![
-            ("action", Value::string("query")),
-            (
-                "detail",
-                Value::string(
-                    "Start broad questions with `query` (pass session_id for auto working_tree). Prefer agent_grep / find_* for exact identifiers.",
+        let ritual = ritual_line(&hints);
+        let mut steps = Vec::new();
+        if documents == 0 {
+            let paths = progress::source_folders(&self.project_dir());
+            steps.push(Value::object(vec![
+                ("action", Value::string(hints.name("index"))),
+                (
+                    "detail",
+                    Value::string(format!(
+                        "Nothing is indexed yet. Run {} (the first lookup also starts it).",
+                        hints.index_call(&paths)
+                    )),
                 ),
-            ),
-        ])];
-        if chunk_pct < 5.0
-            || crate::store::int_field(&self.enrichment_plan(), "candidates_total") > 0
+            ]));
+        }
+        if hints.offers("query") {
+            steps.push(Value::object(vec![
+                ("action", Value::string(hints.name("query"))),
+                (
+                    "detail",
+                    Value::string(format!(
+                        "Start broad questions with {} (pass session_id for auto working_tree).",
+                        hints.name("query")
+                    )),
+                ),
+            ]));
+        }
+        if tier2
+            && documents > 0
+            && (chunk_pct < 5.0
+                || crate::store::int_field(&self.enrichment_plan(), "candidates_total") > 0)
         {
             steps.push(Value::object(vec![
                 ("action", Value::string("enrich_tier2")),
                 (
                     "detail",
                     Value::string(format!(
-                        "Tier-2 coverage is {chunk_pct:.1}% (target ≥20% on hot paths). Use enrichment_plan / doctor enrichment_preview, then bulk_store_summaries on top candidates."
+                        "Tier-2 coverage is {chunk_pct:.1}% (target 20% or more on hot paths). Use {}, then {} on its top candidates.",
+                        hints.name("enrichment_plan"),
+                        hints.name("bulk_store_summaries")
                     )),
                 ),
             ]));
         }
         steps.push(Value::object(vec![
             ("action", Value::string("ritual")),
-            ("detail", Value::string(ritual)),
+            ("detail", Value::string(&ritual)),
         ]));
-        let mut preview = self.map_with(None, Some(8), Some(120));
-        if let Value::Object(pairs) = &mut preview {
-            if let Some((_, health_slot)) = pairs.iter_mut().find(|(key, _)| key == "index_health")
-            {
-                if let Value::Object(health_pairs) = health_slot {
-                    health_pairs.retain(|(key, _)| key != "latest_indexed_at");
-                    health_pairs.push(("latest_indexed_at".to_string(), self.indexed_stamp()));
-                    health_pairs.push((
-                        "seconds_since_last_index".to_string(),
-                        Value::Float(self.seconds_since_last_index()),
-                    ));
-                }
-            }
-        }
-        Value::object(vec![
+        let preview = self.map_with(None, Some(8), Some(120));
+        let mut out = Value::object(vec![
             ("stele_version", Value::string(crate::VERSION)),
             ("python", host_python()),
             (
@@ -1392,14 +1484,7 @@ impl Engine {
             ),
             ("environment", self.environment_check()),
             ("map_preview", preview),
-            ("recommended_mcp_mode", Value::string("lite")),
-            ("recommended_ritual", Value::string(ritual)),
-            (
-                "mcp_config",
-                Value::string(
-                    "{\n  \"mcpServers\": {\n    \"stele-context\": {\n      \"command\": \"stele-context\",\n      \"args\": [\"serve-mcp\"],\n      \"env\": {\n        \"STELE_MCP_MODE\": \"lite\"\n      }\n    }\n  }\n}",
-                ),
-            ),
+            ("recommended_ritual", Value::string(&ritual)),
             ("next_steps", Value::Array(steps)),
             (
                 "token_savings",
@@ -1412,13 +1497,201 @@ impl Engine {
                     (
                         "note",
                         Value::string(format!(
-                            "If the agent reuses the index instead of re-reading every file, up to ~{tokens} tokens of full-file re-read can be avoided (use get_context + diff_since_cache for deltas)."
+                            "If the agent reuses the index instead of re-reading every file, up to ~{tokens} tokens of full-file re-read can be avoided (use {} for deltas).",
+                            hints.name("get_context")
                         )),
                     ),
                 ]),
             ),
-            ("enrichment_preview", enrichment_preview(&self.enrichment_plan())),
-        ])
+        ]);
+        if let Value::Object(pairs) = &mut out {
+            if tier2 {
+                pairs.push((
+                    "enrichment_preview".to_string(),
+                    enrichment_preview(&self.enrichment_plan()),
+                ));
+            }
+            // A standalone setup's advice; behind the harness it is noise.
+            if !hints.harnessed() {
+                pairs.push(("recommended_mcp_mode".to_string(), Value::string("lite")));
+                pairs.push((
+                    "mcp_config".to_string(),
+                    Value::string(
+                        "{\n  \"mcpServers\": {\n    \"stele-context\": {\n      \"command\": \"stele-context\",\n      \"args\": [\"serve-mcp\"],\n      \"env\": {\n        \"STELE_MCP_MODE\": \"lite\"\n      }\n    }\n  }\n}",
+                    ),
+                ));
+            }
+        }
+        out
+    }
+
+    /// A file's outline (2.6, `map path=<file>`): every definition in it
+    /// with its line range, so an agent reads only the lines it needs. A
+    /// range runs to the line before the next definition at the same or a
+    /// shallower indent, less the blank, comment and attribute lines that
+    /// lead into that next definition.
+    pub fn outline(&self, path: &str) -> Result<Value, String> {
+        const ROWS: usize = 400;
+        let want = path.replace('\\', "/");
+        let want = want.trim_start_matches("./");
+        let Some(doc) = self
+            .store
+            .state
+            .documents
+            .iter()
+            .find(|doc| doc.path.replace('\\', "/") == want)
+        else {
+            return Err(format!(
+                "{path} is not an indexed file. map without path lists the indexed files; index paths=[\"{want}\"] adds it."
+            ));
+        };
+        let abs = self.cwd.join(&doc.path);
+        let stale = fs::metadata(&abs)
+            .map(|meta| meta.len() != doc.size || mtime_ns(&meta) != doc.mtime_ns)
+            .unwrap_or(true);
+        let bytes = fs::read(&abs).unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
+        let mut lines: Vec<&str> = text.split('\n').collect();
+        if lines.last().is_some_and(|line| line.trim().is_empty()) {
+            lines.pop();
+        }
+        let total = lines.len() as u32;
+        let mut defs: Vec<&Symbol> = self
+            .store
+            .state
+            .symbols
+            .iter()
+            .filter(|sym| {
+                sym.path == doc.path
+                    && sym.role == "definition"
+                    && sym.kind != "field"
+                    && sym.kind != "variable"
+                    && sym.line > 0
+            })
+            .collect();
+        defs.sort_by(|left, right| left.line.cmp(&right.line).then(left.name.cmp(&right.name)));
+        defs.dedup_by(|right, left| right.line == left.line && right.name == left.name);
+        let indent = |line: u32| -> usize {
+            let text = lines.get(line as usize - 1).copied().unwrap_or("");
+            text.chars()
+                .take_while(|ch| ch.is_whitespace())
+                .map(|ch| if ch == '\t' { 4 } else { 1 })
+                .sum()
+        };
+        let text_of = |line: u32| lines.get(line as usize - 1).copied().unwrap_or("").trim();
+        // A definition ends at the first later line, at its own indent or
+        // less, that is not part of its head: a closing bracket there is its
+        // last line (unless the head goes on: `) -> T {`, `):`), anything
+        // else starts the next item, so the definition ends at the last
+        // non-blank line before it.
+        let end_of = |start: u32| -> u32 {
+            let depth = indent(start);
+            let mut last = start;
+            for line in start + 1..=total {
+                let text = text_of(line);
+                if text.is_empty() {
+                    continue;
+                }
+                if indent(line) > depth {
+                    last = line;
+                    continue;
+                }
+                let closer = text.starts_with(['}', ')', ']']) || text == "end";
+                let goes_on = text.ends_with(['{', '(', '[', ':', ',']) || text.ends_with("=>");
+                if closer && goes_on {
+                    last = line;
+                    continue;
+                }
+                if text.starts_with("where") || text == "{" {
+                    last = line;
+                    continue;
+                }
+                return if closer { line } else { last };
+            }
+            last
+        };
+        let mut rows = Vec::new();
+        for def in &defs {
+            let end = end_of(def.line);
+            let mut row = vec![
+                ("name", Value::string(&def.name)),
+                ("kind", Value::string(&def.kind)),
+                ("start", Value::Int(def.line as i64)),
+                ("end", Value::Int(end as i64)),
+            ];
+            if let Some(container) = def.container.as_ref().filter(|text| !text.is_empty()) {
+                row.push(("in", Value::string(container)));
+            }
+            rows.push(Value::object(row));
+        }
+        let count = rows.len();
+        rows.truncate(ROWS);
+        let mut out = vec![
+            ("path", Value::string(&doc.path)),
+            ("lines", Value::Int(total as i64)),
+            ("count", Value::Int(count as i64)),
+            ("symbols", Value::Array(rows)),
+        ];
+        if count > ROWS {
+            out.push(("omitted", Value::Int((count - ROWS) as i64)));
+        }
+        if stale {
+            out.push((
+                "stale",
+                Value::string(
+                    "the file changed since it was indexed; index it again for exact lines",
+                ),
+            ));
+        }
+        Ok(Value::object(out))
+    }
+
+    /// The document, chunk and symbol counts with the newest index time,
+    /// the commit and the folders, as `ready` reads them from summary.json.
+    pub fn summary(&self) -> Value {
+        self.store.state.summary()
+    }
+
+    /// The short doctor (2.6, the MCP default): state, one line of facts,
+    /// the call that fixes it, and the three lookups to start with.
+    pub(crate) fn doctor_brief(&self) -> Value {
+        let hints = crate::mcp::hints::Hints::current(&self.project_dir());
+        let ready = crate::readiness::of_engine(self, &hints);
+        let mut pairs = vec![
+            ("version".to_string(), Value::string(crate::VERSION)),
+            ("state".to_string(), Value::string(&ready.state)),
+            ("summary".to_string(), Value::string(&ready.summary)),
+            (
+                "fix".to_string(),
+                ready.fix.clone().map(Value::String).unwrap_or(Value::Null),
+            ),
+            (
+                "seconds_since_last_index".to_string(),
+                self.seconds_since_last_index()
+                    .map(|secs| Value::Int(secs as i64))
+                    .unwrap_or(Value::Null),
+            ),
+        ];
+        let mut ask = Vec::new();
+        for (tool, question) in [
+            ("find_definition", "Where is X defined?"),
+            ("find_references", "Who uses X? Is X dead?"),
+            ("impact_radius", "What breaks if X changes?"),
+            ("map", "What is in this file? (path=<file>)"),
+        ] {
+            if hints.offers(tool) {
+                ask.push(Value::string(format!("{question} {}", hints.name(tool))));
+            }
+        }
+        pairs.push(("ask".to_string(), Value::Array(ask)));
+        pairs.push((
+            "more".to_string(),
+            Value::string(format!(
+                "{} full=true: storage, Tier-2 coverage, map preview",
+                hints.name("doctor")
+            )),
+        ));
+        Value::Object(pairs)
     }
 
     pub fn history(&self) -> Result<Value, String> {
@@ -2164,6 +2437,24 @@ fn plan_field<'a>(plan: &'a Value, key: &str) -> Option<&'a Value> {
         .map(|(_, item)| item)
 }
 
+/// doctor's ritual: the session's own tools in the order an agent uses them.
+fn ritual_line(hints: &crate::mcp::hints::Hints) -> String {
+    [
+        ("doctor", ""),
+        ("query", " (session_id)"),
+        ("find_definition", ""),
+        ("find_references", ""),
+        ("agent_grep", ""),
+        ("get_context", " (trust/diff)"),
+        ("detect_changes", " after edits"),
+    ]
+    .iter()
+    .filter(|(tool, _)| hints.offers(tool))
+    .map(|(tool, note)| format!("{}{note}", hints.name(tool)))
+    .collect::<Vec<_>>()
+    .join(" -> ")
+}
+
 fn enrichment_preview(plan: &Value) -> Value {
     let candidates = match plan_field(plan, "candidates") {
         Some(Value::Array(rows)) => rows.iter().take(8).cloned().collect(),
@@ -2429,11 +2720,11 @@ impl Engine {
         }
     }
 
-    fn seconds_since_last_index(&self) -> f64 {
+    fn seconds_since_last_index(&self) -> Option<f64> {
         let Value::Float(latest) = self.indexed_stamp() else {
-            return 0.0;
+            return None;
         };
-        (now_f64() - latest).max(0.0)
+        Some((now_f64() - latest).max(0.0))
     }
 
     pub fn store_dynamic_remove(&mut self, name: &str) {

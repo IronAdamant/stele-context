@@ -159,7 +159,8 @@ const SIGS: &[Sig] = &[
     Sig {
         tool: "doctor",
         var_kw: false,
-        params: &[],
+        // 2.6: a short answer by default; full=true for the whole report.
+        params: &[("full", false, "boolean")],
     },
     Sig {
         tool: "document_lock",
@@ -339,14 +340,22 @@ const SIGS: &[Sig] = &[
         tool: "index",
         var_kw: false,
         params: &[
-            ("paths", true, "list of strings"),
+            // 2.6: optional; the project's source folders by default.
+            ("paths", false, "list of strings"),
             ("force_reindex", false, "boolean"),
             ("agent_id", false, "string"),
             ("expected_versions", false, "object"),
             ("summaries", false, "object"),
             // 2.2 (MIGRATION.md).
             ("full", false, "boolean"),
+            // 2.6: return early with a job_id after this many seconds.
+            ("waitSeconds", false, "number"),
         ],
+    },
+    Sig {
+        tool: "job_status",
+        var_kw: false,
+        params: &[("job_id", true, "string"), ("waitSeconds", false, "number")],
     },
     Sig {
         tool: "list_agents",
@@ -378,6 +387,8 @@ const SIGS: &[Sig] = &[
             ("path_prefix", false, "string"),
             // 2.4: answer for this git worktree (base index + overlay).
             ("worktree_root", false, "string"),
+            // 2.6: one file's outline (its symbols with line ranges).
+            ("path", false, "string"),
         ],
     },
     Sig {

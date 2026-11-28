@@ -18,6 +18,7 @@ pub mod media;
 pub(crate) mod oracle;
 pub mod pyre;
 pub mod pyver;
+pub(crate) mod readiness;
 pub mod root;
 pub mod search;
 pub mod store;
@@ -26,7 +27,7 @@ pub mod syntax;
 pub mod walk;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const SCHEMA_VERSION: &str = "2.5.0";
+pub const SCHEMA_VERSION: &str = "2.6.0";
 
 /// A temp path no other test of this run uses: the process id, a
 /// per-process counter (tests run in parallel and Windows clocks are
