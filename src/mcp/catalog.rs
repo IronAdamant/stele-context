@@ -8,20 +8,21 @@
 
 /// One line per tool: what it is for and, where it matters, its default.
 const DESCRIPTIONS: &[(&str, &str)] = &[
-    ("index", "Index files or directories so search, symbols and get_context can use them. Re-run on files you changed."),
-    ("remove", "Remove a document and its chunks, symbols and annotations from the index."),
-    ("detect_changes", "Files modified, new or removed since the last index; changed files are re-indexed."),
-    ("search", "Find code by what it is called or does: the chunk that defines a named symbol comes first, then ranked matches. Use when you know a name or concept but not the file; grep for every literal match. include_edges=true adds symbol links."),
-    ("agent_grep", "Grep the index with each match's enclosing fn/class and a classification, within max_tokens (default 1000). Plain grep is as good for files outside the index."),
-    ("search_text", "Exact substring or regex over every indexed chunk, with grep's recall. limit defaults to 20."),
-    ("query", "A question in words: merges ranked search (definitions first), symbol lookups and grep in one list. For one known identifier, find_definition and find_references are sharper."),
-    ("find_references", "Beats grep -w for 'who uses X' and 'is X dead': the definition, every code line naming X (not comments or strings) and a verdict. Rust fields too, by owner where the line names the type (self.x in impl T), else name_only (no type inference). named_in: other-language files and strings naming X (scripts, docs)."),
-    ("find_definition", "Beats grep for 'where is X defined': one row per definition (fn, struct, trait, macro_rules!, const ...) with path, line, signature and a short preview, no call sites. full=true adds the chunk text."),
-    ("impact_radius", "What a change to a symbol, file or chunk can break: its dependents across files through the symbol graph, which grep cannot follow; named_in adds scripts and docs naming a symbol. summary_mode=true keeps it short."),
-    ("coupling", "Files coupled to a file through shared symbols (mode edges) or common consumers (co_consumers); check before moving or splitting a file."),
-    ("get_context", "Cached text of files with unchanged/changed/new status, so unchanged files need no re-read."),
-    ("doctor", "Session start: index health, counts, Tier-2 coverage and next steps."),
-    ("map", "Project overview: documents by token size (max_documents, default 50), totals, index health."),
+    ("index", "Build or refresh the index (default: the project's source folders; unchanged files skipped). Blocks until done; waitSeconds returns early with a job_id."),
+    ("job_status", "Wait for an index job; returns when it ends (waitSeconds=0: progress now). Call once, do not poll."),
+    ("remove", "Drop a file from the index."),
+    ("detect_changes", "What changed since the last index? Lists and re-indexes modified, new and removed files."),
+    ("search", "Where is the code that does X? Ranked chunks, the defining one first. For one known name use find_definition."),
+    ("agent_grep", "Grep the index; each match with its enclosing fn/class, within max_tokens (default 1000)."),
+    ("search_text", "Every indexed chunk with this text or regex (grep's recall). limit defaults to 20."),
+    ("query", "A question in words: search, symbol lookups and grep merged. For one known name use find_definition / find_references."),
+    ("find_references", "Who uses X? Is X dead? The definition, every code line naming X and a verdict; Rust fields by owner type; named_in: scripts and docs naming X."),
+    ("find_definition", "Where is X defined? One row per definition (fn, struct, trait, macro, const ...): path, line, signature. full=true adds the text."),
+    ("impact_radius", "What breaks if X changes? Dependents across files via the symbol graph. summary_mode=true keeps it short."),
+    ("coupling", "Which files are tied to this one (shared symbols, or co_consumers)? Check before moving or splitting a file."),
+    ("get_context", "Cached text of files, marked unchanged/changed/new, so unchanged files need no re-read."),
+    ("doctor", "Is the index ready? State, counts and the fix in a few lines; full=true for the whole report."),
+    ("map", "What is in this file? path=<file>: its symbols with line ranges, to read only what you need. No path: files by size."),
     ("document_lock", "Claim a file for one agent: acquire, refresh, release, release_all, status, conflicts, reap."),
     ("annotations", "Notes on files or chunks that persist across sessions and agents: create, get, update, delete, search."),
     ("register_dynamic_symbols", "Register runtime symbols (hooks, handlers) that have no definition in the source."),
@@ -182,12 +183,60 @@ pub(crate) fn entry(tool: &str) -> crate::json::Value {
     if !required.is_empty() {
         schema.push(("required".to_string(), Value::Array(required)));
     }
-    Value::object(vec![
+    let mut entry = vec![
         ("name", Value::string(tool)),
         ("description", Value::string(describe(tool))),
         ("inputSchema", Value::Object(schema)),
-    ])
+    ];
+    if READ_ONLY.contains(&tool) {
+        entry.push((
+            "annotations",
+            Value::object(vec![("readOnlyHint", Value::Bool(true))]),
+        ));
+    }
+    Value::object(entry)
 }
+
+/// 2.6 (the suite's contract C4): tools that change nothing outside Stele's
+/// own rebuildable index. A lookup may build or refresh that index (the
+/// first lookup on an empty one, `get_context` on a file not yet in it);
+/// it writes no notes, locks, sessions or files of the project. Tools
+/// that do (index takes index-time locks, annotations, locks, KV, session
+/// rollback, removing .pyc files) are not marked.
+const READ_ONLY: &[&str] = &[
+    "job_status",
+    "search",
+    "agent_grep",
+    "search_text",
+    "query",
+    "find_references",
+    "find_definition",
+    "impact_radius",
+    "coupling",
+    "get_context",
+    "doctor",
+    "map",
+    "enrichment_plan",
+    "get_search_history",
+    "get_session_read_files",
+    "detect_modality",
+    "get_supported_formats",
+    "history",
+    "get_relevant_kv",
+    "list_sessions",
+    "stale_chunks",
+    "get_dynamic_symbols",
+    "list_agents",
+    "get_notifications",
+    "environment_check",
+    "get_chunk_history",
+    "stats",
+    "project_brief",
+    "get_annotations",
+    "search_annotations",
+    "get_document_lock_status",
+    "get_conflicts",
+];
 
 /// The `tools/list` result for these tools.
 pub(crate) fn document(tools: &[&str]) -> String {
@@ -267,9 +316,10 @@ mod tests {
             lock.contains(r#""action":{"type":"string","enum":["acquire""#),
             "{lock}"
         );
-        // index fills in agent_id itself, so only paths is required.
+        // index fills in agent_id itself, and since 2.6 paths defaults to
+        // the project's source folders: nothing is required.
         let index = crate::json::to_string(&entry_of("index"));
-        assert!(index.contains(r#""required":["paths"]"#), "{index}");
+        assert!(!index.contains(r#""required""#), "{index}");
     }
 
     /// Every `type` in every schema is a JSON Schema type. The Anthropic API

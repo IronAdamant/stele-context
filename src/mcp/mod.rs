@@ -12,16 +12,52 @@ use std::io::{self, BufRead, Write};
 mod catalog;
 mod compact;
 pub(crate) mod groups;
+pub(crate) mod hints;
+mod jobs;
+#[cfg(test)]
+mod session_tests;
 mod signature;
 
 const HANDSHAKES: &[&str] = &["2026-07-28", "2025-11-25", "2025-06-18"];
 
 /// The second line of the initialize instructions (2.4): when Stele beats
 /// grep, when grep is the better tool, and how to ask from a worktree.
-const USAGE: &str = "Stele beats grep for where a symbol is defined (find_definition), every use of it with a dead-code verdict (find_references, Rust struct fields included) and what a change breaks (impact_radius). Both list the scripts, docs and string literals that name the symbol (named_in), which a compiler never sees. Use grep for other text and for files outside the index. In a git worktree pass worktree_root=<its absolute path> to read tools.";
+/// 2.6: only the session's own tools, as the agent sees them.
+fn usage(hints: &hints::Hints) -> String {
+    let mut parts = Vec::new();
+    let asks = [
+        ("find_definition", "Where is X defined?"),
+        ("find_references", "Who uses X? Is X dead?"),
+        ("impact_radius", "What breaks if X changes?"),
+        ("map", "What is in this file (symbols with line ranges)?"),
+    ];
+    let offered: Vec<String> = asks
+        .iter()
+        .filter(|(tool, _)| hints.offers(tool))
+        .map(|(tool, question)| format!("{question} {}", hints.name(tool)))
+        .collect();
+    if !offered.is_empty() {
+        parts.push(format!(
+            "Ask Stele before grep or reading whole files. {}.",
+            offered.join("; ")
+        ));
+    }
+    if hints.offers("find_references") {
+        parts.push(
+            "References list the scripts, docs and strings that name a symbol (named_in)."
+                .to_string(),
+        );
+    }
+    parts.push("The first lookup on an empty index starts building it. Use grep for other text and for files outside the index.".to_string());
+    if hints.offers("find_definition") {
+        parts.push("In a git worktree pass worktree_root=<its absolute path> to read tools, or start the server with STELE_WORKTREE_ROOT.".to_string());
+    }
+    parts.join(" ")
+}
 
 const LITE: &[&str] = &[
     "index",
+    "job_status",
     "remove",
     "detect_changes",
     "search",
@@ -127,6 +163,13 @@ pub fn serve_with(storage: Option<&std::path::Path>) -> Response {
     // linked git worktree answers for when that tree has no index of its
     // own (crate::engine::overlay::auto_worktree).
     let mut overlays = crate::engine::overlay::Overlays::new();
+    // 2.6: index jobs; a running one is stopped and saved at shutdown.
+    let mut jobs = jobs::Jobs::new();
+    // 2.6: a worktree set once for the session; worktree_root on a call
+    // still wins.
+    let session_tree = std::env::var("STELE_WORKTREE_ROOT")
+        .ok()
+        .filter(|text| !text.trim().is_empty());
     let auto = std::env::current_dir()
         .ok()
         .and_then(|cwd| crate::engine::overlay::auto_worktree(&cwd, storage));
@@ -197,7 +240,11 @@ pub fn serve_with(storage: Option<&std::path::Path>) -> Response {
                 if let Value::Object(pairs) = &mut result {
                     pairs.push((
                         "instructions".to_string(),
-                        Value::string(format!("{}\n{USAGE}", surface.instructions(&catalogue))),
+                        Value::string(format!(
+                            "{}\n{}",
+                            surface.instructions(&catalogue),
+                            usage(&hints::Hints::current(&project))
+                        )),
                     ));
                 }
                 result
@@ -236,10 +283,36 @@ pub fn serve_with(storage: Option<&std::path::Path>) -> Response {
                     }
                     registered = true;
                 }
+                let name = string_field(&params, "name");
+                // 2.6: index and job_status run jobs and manage the store
+                // themselves; while a job holds the store, other tools
+                // that read it answer "building" instead of waiting.
+                if name == "index" || name == "job_status" {
+                    let result = job_call(engine.as_mut(), &name, &params, &mut jobs, &mut stdout);
+                    send(
+                        &mut stdout,
+                        json::to_string(&Value::object(vec![
+                            ("jsonrpc", Value::string("2.0")),
+                            ("id", id),
+                            ("result", result),
+                        ])),
+                    );
+                    continue;
+                }
+                if let Some(busy) = busy_answer(&name, &mut jobs, engine.as_ref()) {
+                    send(
+                        &mut stdout,
+                        json::to_string(&Value::object(vec![
+                            ("jsonrpc", Value::string("2.0")),
+                            ("id", id),
+                            ("result", busy),
+                        ])),
+                    );
+                    continue;
+                }
                 // The store is held for one call at a time, so two agents'
                 // servers (and the CLI) can share a project.
                 let reacquired = engine.as_mut().map(Engine::reacquire_store);
-                let name = string_field(&params, "name");
                 let default_tree = auto
                     .as_ref()
                     .filter(|_| crate::engine::overlay::WORKTREE_TOOLS.contains(&name.as_str()));
@@ -273,12 +346,19 @@ pub fn serve_with(storage: Option<&std::path::Path>) -> Response {
                                     &params,
                                     &mut overlays,
                                     Some(&tree.display().to_string()),
+                                    &mut jobs,
                                 ),
                             };
                             main.release_store();
                             result
                         }
-                        _ => tools_call_in(engine.as_mut(), &params, &mut overlays, None),
+                        _ => tools_call_in(
+                            engine.as_mut(),
+                            &params,
+                            &mut overlays,
+                            session_tree.as_deref(),
+                            &mut jobs,
+                        ),
                     },
                 };
                 if let Some(engine) = engine.as_mut() {
@@ -360,7 +440,7 @@ fn filtered_tools_json(selection: &groups::Selection) -> String {
 }
 
 /// Every tool name in the current `STELE_MCP_MODE`.
-fn mode_tool_names() -> Vec<&'static str> {
+pub(crate) fn mode_tool_names() -> Vec<&'static str> {
     let mode = std::env::var("STELE_MCP_MODE").unwrap_or_else(|_| "lite".to_string());
     mode_names(&mode)
 }
@@ -405,7 +485,7 @@ fn attach_hint(name: &str, value: &mut Value) {
 
 /// 1.5.2 `hint_for_tool_result`: a hint for a dict result that carries an
 /// error or found nothing. `None` when the result already has a hint.
-pub(crate) fn result_hint(name: &str, value: &Value) -> Option<&'static str> {
+pub(crate) fn result_hint(name: &str, value: &Value) -> Option<String> {
     let Value::Object(pairs) = value else {
         return None;
     };
@@ -474,29 +554,48 @@ pub(crate) fn bind_args(name: &str, args: &Value, inject: bool) -> Result<(), St
     signature::bind(name, &keys, alias, inject)
 }
 
-pub(crate) fn healing_hint(name: &str, err: &str) -> Option<&'static str> {
+pub(crate) fn healing_hint(name: &str, err: &str) -> Option<String> {
+    let hints = hints::Hints::here();
     if err.contains("database is locked")
         || err.contains("busy")
         || err.contains("unable to open database file")
     {
-        return Some("SQLite is under load. Run detect_changes or wait a moment and retry.");
+        return Some(
+            "The store is busy (another Stele process holds it); retry in a moment.".to_string(),
+        );
     }
-    if name == "impact_radius" || name == "coupling" {
-        if err.contains("0 affected")
-            || err.contains("no seed")
-            || err.contains("provide chunk_id")
-            || err.contains("no definitions")
-            || err.contains("empty")
-        {
-            return Some(
-                "Impact/coupling found no useful seeds or edges. Pass document_path, chunk_id, or symbol; for base classes with high fan-in try find_references on exported symbols and impact_radius(direction='dependents', summary_mode=true).",
-            );
+    let no_seed = [
+        "0 affected",
+        "no seed",
+        "provide chunk_id",
+        "no definitions",
+        "empty",
+    ]
+    .iter()
+    .any(|text| err.contains(text));
+    if (name == "impact_radius" || name == "coupling") && no_seed {
+        let mut hint =
+            "No seeds or edges found. Pass document_path, chunk_id or symbol".to_string();
+        if hints.offers("find_references") && hints.offers("impact_radius") {
+            hint.push_str(&format!(
+                "; for a base type with many users try {} on its exported names, then {} direction=\"dependents\" summary_mode=true",
+                hints.name("find_references"),
+                hints.name("impact_radius")
+            ));
         }
+        hint.push('.');
+        return Some(hint);
     }
     if name == "search" && err.contains('0') && !err.contains("hnsw") {
-        return Some(
-            "Tier-1 semantic search returned no strong matches. Results may fall back to BM25 keyword ranking. Consider adding Tier-2 summaries for this topic.",
-        );
+        let mut hint =
+            "No strong semantic matches; results fall back to keyword (BM25) ranking.".to_string();
+        if hints.offers("bulk_store_summaries") {
+            hint.push_str(&format!(
+                " Tier-2 summaries ({}) sharpen this.",
+                hints.name("bulk_store_summaries")
+            ));
+        }
+        return Some(hint);
     }
     None
 }
@@ -508,6 +607,7 @@ fn tools_call_in(
     params: &Value,
     overlays: &mut crate::engine::overlay::Overlays,
     default_tree: Option<&str>,
+    jobs: &mut jobs::Jobs,
 ) -> Value {
     let name = string_field(params, "name");
     let Some(engine) = engine else {
@@ -535,6 +635,12 @@ fn tools_call_in(
             .filter(|_| crate::engine::overlay::WORKTREE_TOOLS.contains(&name.as_str()))
             .map(str::to_string)
     });
+    // 2.6 (C2, C5): an empty index builds itself; a path the index does
+    // not cover is said so, never answered with "nothing found".
+    let built = match prepare_lookup(engine, &name, &args, tree.is_some(), jobs) {
+        Ok(note) => note,
+        Err(answer) => return answer,
+    };
     let called = match tree {
         Some(tree) => bind_args(&name, &args, true).and_then(|()| {
             overlays
@@ -550,10 +656,18 @@ fn tools_call_in(
     let (text, is_error) = match called {
         Ok(mut value) => {
             attach_hint(&name, &mut value);
+            if let (Some(note), Value::Object(pairs)) = (built, &mut value) {
+                pairs.push(("index_built".to_string(), Value::string(note)));
+            }
             if name == "doctor" {
+                // The short doctor carries only an AGENTS.md warning; the
+                // full one also the groups line.
+                let full = compact::wants_full(&args);
                 if let Value::Object(pairs) = &mut value {
                     for (key, line) in groups::doctor_fields(&mode_tool_names()) {
-                        pairs.push((key, Value::string(line)));
+                        if full || key == "tool_groups_warning" {
+                            pairs.push((key, Value::string(line)));
+                        }
                     }
                 }
             }
@@ -573,6 +687,358 @@ fn tools_call_in(
     };
     engine.note_operation();
     tool_result(&text, is_error)
+}
+
+/// Tools that read the index and would answer "nothing" from an empty one.
+const LOOKUPS: &[&str] = &[
+    "find_definition",
+    "find_references",
+    "impact_radius",
+    "coupling",
+    "search",
+    "search_text",
+    "agent_grep",
+    "query",
+    "map",
+    "get_context",
+];
+
+/// Tools that never touch the store: they answer while a job runs.
+const STORELESS: &[&str] = &["detect_modality", "get_supported_formats"];
+
+/// Seconds a first lookup waits for the index it starts before it answers
+/// "building" (`STELE_FIRST_INDEX_WAIT_SECONDS`, default 10).
+fn first_index_wait() -> std::time::Duration {
+    let secs = std::env::var("STELE_FIRST_INDEX_WAIT_SECONDS")
+        .ok()
+        .and_then(|text| text.trim().parse::<f64>().ok())
+        .filter(|secs| *secs >= 0.0)
+        .unwrap_or(10.0);
+    std::time::Duration::from_secs_f64(secs.min(3600.0))
+}
+
+/// The paths a lookup asks about (relative to the project).
+fn asked_paths(name: &str, args: &Value) -> Vec<String> {
+    let mut paths = Vec::new();
+    match name {
+        "get_context" => {
+            paths.extend(string_list(args, "document_paths"));
+            paths.extend(string_list(args, "paths"));
+            paths.extend(arg(args, "path").or_else(|| arg(args, "document_path")));
+        }
+        "search" | "query" => paths.extend(arg(args, "path_prefix")),
+        "map" => paths.extend(arg(args, "path").or_else(|| arg(args, "path_prefix"))),
+        "coupling" => paths.extend(arg(args, "path").or_else(|| arg(args, "document_path"))),
+        _ => paths.extend(arg(args, "document_path")),
+    }
+    paths.retain(|path| !path.is_empty() && path != "." && path != "./");
+    paths
+}
+
+/// The answer to a call that came while the index is being built: an
+/// error naming the job, never an empty result.
+fn building_answer(tool: &str, job: &str, line: &str, hints: &hints::Hints) -> Value {
+    tool_result(
+        &json::to_string(&Value::object(vec![
+            (
+                "error",
+                Value::string(format!(
+                    "The index is being built (job {job}: {line}), so {} cannot answer yet; an answer now would miss files.",
+                    hints.name(tool)
+                )),
+            ),
+            ("status", Value::string("building")),
+            ("job_id", Value::string(job)),
+            (
+                "next",
+                Value::string(format!(
+                    "{} job_id=\"{job}\" waits until it ends (call it once); then call {} again.",
+                    hints.name("job_status"),
+                    hints.name(tool)
+                )),
+            ),
+        ])),
+        true,
+    )
+}
+
+/// Before a lookup runs: `Ok(Some(note))` when the index was built for it
+/// just now, `Ok(None)` to run as is, `Err(answer)` to answer instead.
+fn prepare_lookup(
+    engine: &mut Engine,
+    name: &str,
+    args: &Value,
+    in_worktree: bool,
+    jobs: &mut jobs::Jobs,
+) -> Result<Option<String>, Value> {
+    if !LOOKUPS.contains(&name) {
+        return Ok(None);
+    }
+    let project = engine.project_dir();
+    let hints = hints::Hints::current(&project);
+    let asked = asked_paths(name, args);
+    if name == "get_context" && !in_worktree {
+        // Cheap: index the asked files that the index lacks, then answer.
+        let missing: Vec<String> = asked
+            .iter()
+            .filter(|path| !engine.covers(path) && project.join(path).is_file())
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return Ok(None);
+        }
+        return match engine.index(&missing, false) {
+            Ok(_) => Ok(Some(format!(
+                "{} not in the index before; indexed now.",
+                missing.join(", ")
+            ))),
+            Err(message) => Err(tool_result(
+                &json::to_string(&Value::object(vec![("error", Value::string(message))])),
+                true,
+            )),
+        };
+    }
+    if name == "get_context" {
+        return Ok(None);
+    }
+    if engine.document_count() == 0 {
+        let folders = crate::engine::progress::source_folders(&project);
+        let id = match jobs.start(engine, &folders, false, "", "first use") {
+            Ok(id) => id,
+            Err(running) => running,
+        };
+        engine.release_store();
+        let waited = jobs.wait(&id, first_index_wait(), |_| {});
+        let reacquired = engine.reacquire_store();
+        if let Err(message) = reacquired {
+            return Err(tool_result(
+                &json::to_string(&Value::object(vec![("error", Value::string(message))])),
+                true,
+            ));
+        }
+        return match waited {
+            jobs::Waited::Ended => {
+                let status = jobs.status(&id, &hints);
+                if engine.document_count() == 0 {
+                    // The job ended and still nothing: say why, loudly.
+                    let summary = string_field(&status, "summary");
+                    return Err(tool_result(
+                        &json::to_string(&Value::object(vec![
+                            (
+                                "error",
+                                Value::string(format!(
+                                    "The index is empty and building it found nothing to index under {}: {summary}",
+                                    folders.join(", ")
+                                )),
+                            ),
+                            ("fix", Value::string(hints.index_call(&["<your source folders>".to_string()]))),
+                        ])),
+                        true,
+                    ));
+                }
+                Ok(Some(format!(
+                    "The index was empty; built it on first use ({})",
+                    string_field(&status, "summary")
+                )))
+            }
+            _ => {
+                let line = jobs
+                    .running()
+                    .map(|(_, line)| line)
+                    .unwrap_or_else(|| "starting".to_string());
+                Err(building_answer(name, &id, &line, &hints))
+            }
+        };
+    }
+    if in_worktree {
+        return Ok(None);
+    }
+    let uncovered: Vec<&String> = asked
+        .iter()
+        .filter(|path| !engine.covers(path) && project.join(path).exists())
+        .collect();
+    if let Some(path) = uncovered.first() {
+        let roots = engine.indexed_roots();
+        return Err(tool_result(
+            &json::to_string(&Value::object(vec![
+                (
+                    "error",
+                    Value::string(format!(
+                        "{path} is not in the index (it covers {}), so {} cannot answer for it.",
+                        if roots.is_empty() {
+                            "nothing".to_string()
+                        } else {
+                            roots.join(", ")
+                        },
+                        hints.name(name)
+                    )),
+                ),
+                ("fix", Value::string(hints.index_call(&[(*path).clone()]))),
+            ])),
+            true,
+        ));
+    }
+    Ok(None)
+}
+
+/// A call that must not wait for the store while an index job holds it:
+/// the "building" answer, or `None` to run normally.
+fn busy_answer(name: &str, jobs: &mut jobs::Jobs, engine: Option<&Engine>) -> Option<Value> {
+    if STORELESS.contains(&name) || !tool_known(name) || groups::active().hidden(name).is_some() {
+        return None;
+    }
+    let engine = engine?;
+    let hints = hints::Hints::current(&engine.project_dir());
+    if let Some((id, line)) = jobs.running() {
+        return Some(building_answer(name, &id, &line, &hints));
+    }
+    // Another Stele process (a second server, the CLI) is building it.
+    let beat = crate::engine::progress::read_heartbeat(
+        &engine.storage,
+        crate::engine::progress::now_secs(),
+    )?;
+    if beat
+        .job_id
+        .starts_with(&format!("index-{}-", std::process::id()))
+    {
+        return None;
+    }
+    let line = format!(
+        "{}/{} files, in another Stele process",
+        beat.done, beat.total
+    );
+    Some(building_answer(name, &beat.job_id, &line, &hints))
+}
+
+/// `index` and `job_status` (2.6, C6).
+fn job_call(
+    engine: Option<&mut Engine>,
+    name: &str,
+    params: &Value,
+    jobs: &mut jobs::Jobs,
+    stdout: &mut io::Stdout,
+) -> Value {
+    let Some(engine) = engine else {
+        return tool_text(
+            "{\"ok\":false,\"error\":{\"code\":\"storage\",\"message\":\"store did not open\"}}",
+        );
+    };
+    let args = field(params, "arguments")
+        .cloned()
+        .unwrap_or(Value::object(vec![]));
+    let selection = groups::active();
+    if let Some(why) = selection.hidden(name) {
+        return tool_result(&selection.refusal(name, &why), true);
+    }
+    if let Err(message) = bind_args(name, &args, true) {
+        return tool_result(
+            &json::to_string(&Value::object(vec![("error", Value::string(message))])),
+            true,
+        );
+    }
+    let hints = hints::Hints::current(&engine.project_dir());
+    let token = field(params, "_meta")
+        .and_then(|meta| field(meta, "progressToken"))
+        .cloned();
+    let wait = match float_arg(&args, "waitSeconds") {
+        Some(secs) if secs >= 0.0 => {
+            std::time::Duration::from_secs_f64(secs.min(jobs::LONGEST.as_secs_f64()))
+        }
+        _ => jobs::LONGEST,
+    };
+    engine.release_store();
+    let id = if name == "job_status" {
+        arg(&args, "job_id").unwrap_or_default()
+    } else {
+        let mut paths = string_list(&args, "paths");
+        if paths.is_empty() {
+            paths.extend(arg(&args, "path"));
+        }
+        if paths.is_empty() {
+            paths = crate::engine::progress::source_folders(&engine.project_dir());
+        }
+        let force = flag(&args, "force_reindex") || flag(&args, "force");
+        let agent = engine.server_agent().to_string();
+        match jobs.start(engine, &paths, force, &agent, "index") {
+            Ok(id) => id,
+            Err(running) if jobs.running_paths() == paths => running,
+            Err(running) => {
+                let line = jobs.running().map(|(_, line)| line).unwrap_or_default();
+                return tool_result(
+                    &json::to_string(&Value::object(vec![
+                        (
+                            "error",
+                            Value::string(format!(
+                                "Another index job is running (job {running} on {}: {line}).",
+                                jobs.running_paths().join(", ")
+                            )),
+                        ),
+                        ("status", Value::string("running")),
+                        ("job_id", Value::string(&running)),
+                        (
+                            "next",
+                            Value::string(format!(
+                                "{} job_id=\"{running}\" waits until it ends; then call {} again.",
+                                hints.name("job_status"),
+                                hints.name("index")
+                            )),
+                        ),
+                    ])),
+                    true,
+                );
+            }
+        }
+    };
+    if !wait.is_zero() {
+        jobs.wait(&id, wait, |progress| {
+            let Some(token) = &token else {
+                return;
+            };
+            let note = Value::object(vec![
+                ("jsonrpc", Value::string("2.0")),
+                ("method", Value::string("notifications/progress")),
+                (
+                    "params",
+                    Value::object(vec![
+                        ("progressToken", token.clone()),
+                        ("progress", Value::Int(progress.done() as i64)),
+                        ("total", Value::Int(progress.total() as i64)),
+                        ("message", Value::string(progress.line())),
+                    ]),
+                ),
+            ]);
+            send(stdout, json::to_string(&note));
+        });
+    }
+    let mut status = jobs.status(&id, &hints);
+    let state = string_field(&status, "status");
+    // The index result's own fields (compact unless full=true) sit beside
+    // the job's, so a client of 2.5's index reply reads the same keys.
+    if let Value::Object(pairs) = &mut status {
+        if let Some(at) = pairs.iter().position(|(key, _)| key == "result") {
+            let (_, raw) = pairs.remove(at);
+            if let Value::Object(fields) = compact::apply(engine, "index", &args, raw) {
+                for (key, value) in fields {
+                    if !pairs.iter().any(|(have, _)| *have == key) {
+                        pairs.push((key, value));
+                    }
+                }
+            }
+        }
+    }
+    let summaries = string_pairs(&args, "summaries");
+    if name == "index" && state == "completed" && !summaries.is_empty() {
+        let applied = engine
+            .reacquire_store()
+            .and_then(|()| engine.apply_path_summaries(&summaries).map(|_| ()));
+        engine.release_store();
+        if let (Err(message), Value::Object(pairs)) = (applied, &mut status) {
+            pairs.push(("summaries_error".to_string(), Value::string(message)));
+        }
+    }
+    engine.note_operation();
+    let failed = state == "failed" || state == "not_found";
+    tool_result(&json::to_string(&status), failed)
 }
 
 /// Bind the arguments the way 1.5.2's callable would, then run the tool.
@@ -794,7 +1260,11 @@ fn run_tool(engine: &mut Engine, name: &str, args: &Value) -> Result<Value, Stri
                 engine.context_many(&many, session.as_deref())
             }
         }
-        "doctor" => Ok(engine.doctor_snapshot()),
+        // 2.6: the short form by default; full=true is the 2.5 report.
+        "doctor" if compact::wants_full(args) => Ok(engine.doctor_snapshot()),
+        "doctor" => Ok(engine.doctor_brief()),
+        // 2.6: map path=<file> is that file's outline.
+        "map" if arg(args, "path").is_some() => engine.outline(&path),
         "map" => {
             // An empty string is a prefix. `arg` drops empty strings, and
             // 1.5.2 then resolves `""` to `.`, which matches no document.

@@ -18,6 +18,7 @@ pub mod media;
 pub(crate) mod oracle;
 pub mod pyre;
 pub mod pyver;
+pub(crate) mod readiness;
 pub mod root;
 pub mod search;
 pub mod store;

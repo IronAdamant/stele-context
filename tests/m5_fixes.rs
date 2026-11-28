@@ -263,13 +263,16 @@ fn bulk_store_summaries_has_a_valid_schema_and_descriptions_say_when() {
         "{listed}"
     );
     assert!(!listed.contains("object of chunk_id"), "{listed}");
-    assert!(listed.contains("Beats grep"), "{listed}");
+    assert!(listed.contains("Where is X defined?"), "{listed}");
     assert!(
         listed.contains(r#""worktree_root":{"type":"string"}"#),
         "{listed}"
     );
     let init = server.request("initialize", r#"{"protocolVersion":"2025-06-18"}"#);
-    assert!(init.contains("Stele beats grep for"), "{init}");
+    assert!(
+        init.contains("Where is X defined? find_definition"),
+        "{init}"
+    );
     assert!(init.contains("worktree_root"), "{init}");
 }
 

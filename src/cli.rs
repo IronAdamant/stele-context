@@ -47,6 +47,8 @@ struct Parsed {
     help: bool,
     version: bool,
     human: bool,
+    /// `--json` (JSON is already the default; `ready` prints text without it).
+    json: bool,
     storage: Option<PathBuf>,
     command: Option<String>,
     positionals: Vec<String>,
@@ -108,6 +110,9 @@ impl Parsed {
         if command == "doctor" {
             return doctor::report(self.storage.as_deref(), self.human);
         }
+        if command == "ready" {
+            return crate::readiness::cli(self.storage.as_deref(), self.json);
+        }
         if command == "serve-mcp" {
             return crate::mcp::serve_with(self.storage.as_deref());
         }
@@ -139,6 +144,24 @@ impl Parsed {
                 );
             }
         };
+        // 2.6 (C2): a lookup on an empty index fails instead of answering
+        // "nothing found"; "no definitions" only ever means "indexed, and
+        // not there".
+        if LOOKUP_COMMANDS.contains(&command.as_str()) && engine.document_count() == 0 {
+            let folders = crate::engine::progress::source_folders(&engine.project_dir());
+            return Response::failure(
+                &command,
+                EXIT_ERROR,
+                ErrorBody::new(
+                    "not_indexed",
+                    format!(
+                        "Nothing is indexed yet (store {}), so {command} cannot answer.",
+                        engine.storage.display()
+                    ),
+                    format!("stele-context index {}", folders.join(" ")),
+                ),
+            );
+        }
         if command == "serve" {
             return match crate::http_serve::listen(engine, &self.host, self.port) {
                 Ok(()) => Response::success(
@@ -435,6 +458,19 @@ impl Parsed {
 }
 
 /// The commands `--worktree` applies to (the MCP read tools).
+/// Commands that read the index and mean nothing on an empty one.
+const LOOKUP_COMMANDS: &[&str] = &[
+    "search",
+    "search-text",
+    "agent-grep",
+    "query",
+    "find-definition",
+    "find-references",
+    "impact-radius",
+    "coupling",
+    "map",
+];
+
 const WORKTREE_COMMANDS: &[&str] = &[
     "search",
     "search-text",
@@ -464,6 +500,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         help: false,
         version: false,
         human: false,
+        json: false,
         storage: None,
         command: None,
         positionals: Vec::new(),
@@ -528,7 +565,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 "--version" => parsed.version = true,
                 "--help" | "-h" => parsed.help = true,
                 "--human" => parsed.human = true,
-                "--json" => {}
+                "--json" => parsed.json = true,
                 "--storage-dir" => {
                     parsed.storage = Some(PathBuf::from(take_value(args, &mut index)?))
                 }
@@ -547,7 +584,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             match arg.as_str() {
                 "--help" | "-h" => parsed.help = true,
                 "--human" => parsed.human = true,
-                "--json" => {}
+                "--json" => parsed.json = true,
                 "--force" | "--force-reindex" => parsed.force = true,
                 "--summary-mode" => parsed.summary_mode = true,
                 "--all-languages" => parsed.all_languages = true,
@@ -715,6 +752,7 @@ Usage:
 
 Commands:
   doctor              Health, storage, and whether a legacy store is present
+  ready [--json]      Is the index ready: one line (state, summary, the fix)
   index [PATH...]     Chunk and store files. Unchanged files are skipped
   remove PATH         Drop one document from the store
   detect              Compare mtime and size. New files are listed

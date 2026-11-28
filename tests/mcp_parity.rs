@@ -614,6 +614,9 @@ fn parity(binary: &str, python: &str) -> Option<usize> {
         let tool_name = match &*argv[0] {
             "find-references" => "find_references",
             "impact-radius" => "impact_radius",
+            // 2.6: next steps name the session's tools.
+            "query" => "query",
+            "find-definition" => "find_definition",
             _ => "",
         };
         if !tool_name.is_empty() {
@@ -1107,7 +1110,9 @@ fn rust_args(name: &str, arguments: Py) -> Py {
         }
     };
     match name {
-        "find_definition" | "find_references" | "index" | "detect_changes" | "history" => {
+        // 2.6: doctor is short by default; full=true is the 1.5.2 report.
+        "find_definition" | "find_references" | "index" | "detect_changes" | "history"
+        | "doctor" => {
             default("full", Py::Bool(true));
         }
         "get_notifications" => {
@@ -1521,7 +1526,72 @@ fn documented(name: &str, left: &mut Py, right: &mut Py) -> (String, bool) {
             );
         }
     }
+    // MIGRATION.md 2.6: index runs as a job and its reply adds the job's
+    // id, status, one-line summary and progress to the index result.
+    if name == "index" && left.is_dict() && left.get("job_id").is_some() {
+        for side in [&mut *left, &mut *right] {
+            if let Py::Dict(pairs) = side {
+                pairs.retain(|(key, _)| {
+                    !matches!(key.as_str(), "job_id" | "status" | "summary" | "progress")
+                });
+            }
+        }
+        notes.push("index reply carries its job (2.6)".to_string());
+    }
+    // MIGRATION.md 2.6: an empty lookup's guidance says where it looked and
+    // names only the session's tools; the query's next steps likewise.
+    if matches!(name, "find_definition" | "find_references") {
+        if let (Some(Py::Str(_)), Some(Py::Str(theirs))) = (
+            left.get("guidance").cloned(),
+            right.get("guidance").cloned(),
+        ) {
+            if let Some(slot) = left.get_mut("guidance") {
+                *slot = Py::Str(theirs);
+            }
+            notes.push("guidance says where it looked (2.6)".to_string());
+        }
+    }
+    if name == "query" {
+        if let (Some(Py::List(ours)), Some(Py::List(theirs))) = (
+            left.get("suggested_next").cloned(),
+            right.get("suggested_next").cloned(),
+        ) {
+            if ours.len() == theirs.len() {
+                if let Some(slot) = left.get_mut("suggested_next") {
+                    *slot = Py::List(theirs);
+                }
+                notes.push("next steps name the session's tools (2.6)".to_string());
+            }
+        }
+    }
+    // MIGRATION.md 2.6: behind the harness and when a group is off the
+    // report leaves out what does not apply; here nothing is off, so only
+    // the order of the two standalone fields moved to the end.
     if name == "doctor" && left.is_dict() && right.is_dict() {
+        // 2.6: advice and next steps name the session's tools (and say
+        // "index" first on an empty store); an index never built has a null
+        // age rather than 0 seconds.
+        for key in ["next_steps", "recommended_ritual"] {
+            if let Some(theirs) = right.get(key).cloned() {
+                if let Some(slot) = left.get_mut(key) {
+                    *slot = theirs;
+                }
+            }
+        }
+        for (outer, inner) in [
+            ("search_quality", "advice"),
+            ("token_savings", "note"),
+            ("index_health", "seconds_since_last_index"),
+        ] {
+            let theirs = right.get(outer).and_then(|item| item.get(inner)).cloned();
+            if let (Some(theirs), Some(slot)) = (
+                theirs,
+                left.get_mut(outer).and_then(|item| item.get_mut(inner)),
+            ) {
+                *slot = theirs;
+            }
+        }
+        notes.push("advice names the session's tools (2.6)".to_string());
         for side in [&mut *left, &mut *right] {
             if let Some(Py::Dict(health)) = side.get_mut("db_health") {
                 health.retain(|(key, _)| !SQLITE_FIELDS.contains(&key.as_str()));

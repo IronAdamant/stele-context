@@ -331,6 +331,7 @@ impl Slot {
             operations: 0,
             failures: 0,
             overlay: true,
+            progress: None,
         };
         let base_docs: HashMap<String, (String, u64, i64)> = base
             .store

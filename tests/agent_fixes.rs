@@ -138,14 +138,15 @@ impl Drop for Server {
 }
 
 /// Every tool in every mode lists its arguments, with the required ones,
-/// and lite stays small.
+/// and lite stays small (2.6: +360 bytes for job_status and the
+/// readOnlyHint annotations).
 #[test]
 fn every_mode_lists_real_argument_schemas() {
     let project = Project::new();
     for (mode, count, max_bytes) in [
-        ("lite", 25, 10_000),
-        ("standard", 43, 14_000),
-        ("full", 61, 19_000),
+        ("lite", 26, 10_500),
+        ("standard", 44, 14_800),
+        ("full", 62, 19_800),
     ] {
         let mut server = Server::start(&project, mode);
         let listed = server.request("tools/list", "{}");
@@ -156,7 +157,7 @@ fn every_mode_lists_real_argument_schemas() {
             "{mode}"
         );
         assert!(
-            listed.contains(r#"{"name":"find_definition","description":"Beats grep for"#),
+            listed.contains(r#"{"name":"find_definition","description":"Where is X defined?"#),
             "{mode}"
         );
         assert!(listed.contains(r#""required":["symbol"]"#), "{mode}");
