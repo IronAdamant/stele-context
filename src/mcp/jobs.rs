@@ -48,6 +48,8 @@ struct Finished {
 }
 
 pub(crate) struct Jobs {
+    /// How long a first lookup waits for the index it starts.
+    pub(crate) first_wait: Duration,
     running: Option<Running>,
     finished: Vec<Finished>,
     counter: u64,
@@ -70,6 +72,7 @@ impl Jobs {
             .map(Duration::from_secs)
             .unwrap_or(LONGEST);
         Jobs {
+            first_wait: super::first_index_wait(),
             running: None,
             finished: Vec::new(),
             counter: 0,

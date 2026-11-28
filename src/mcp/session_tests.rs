@@ -112,6 +112,36 @@ fn first_lookup_on_an_empty_index_builds_it_and_answers() {
     );
 }
 
+/// A first lookup whose build outlasts the wait answers at the end of the
+/// wait, not at the end of the build (it must not take the store back while
+/// the job holds it).
+#[test]
+fn a_first_lookup_returns_building_after_its_wait_not_after_the_build() {
+    let project = Project::new("first-slow", 600);
+    let mut engine = project.engine();
+    let mut jobs = jobs::Jobs::new();
+    jobs.first_wait = std::time::Duration::from_millis(0);
+    let started = std::time::Instant::now();
+    let (value, error) = run(
+        &mut engine,
+        &mut jobs,
+        "find_definition",
+        Value::object(vec![("symbol", Value::string("alpha"))]),
+    );
+    let took = started.elapsed();
+    let state = string_field(&value, "status");
+    if state == "building" {
+        assert!(error);
+        assert!(string_field(&value, "job_id").starts_with("index-"));
+        // The build itself is still running: the answer did not wait for it.
+        assert!(jobs.running().is_some(), "answered after {took:?}");
+    } else {
+        // A very fast machine finished 600 files inside the reply.
+        assert_eq!(crate::store::int_field(&value, "count"), 1);
+    }
+    jobs.shutdown();
+}
+
 #[test]
 fn a_lookup_during_a_build_is_an_error_naming_the_job() {
     let project = Project::new("building", 400);

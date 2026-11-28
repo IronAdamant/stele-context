@@ -191,11 +191,15 @@ fn building(storage: &Path, hints: &Hints, now: f64) -> Option<Ready> {
 fn judge(counts: &Counts, project: &Path, hints: &Hints, now: f64) -> Ready {
     if counts.documents == 0 {
         let folders = progress::source_folders(project);
+        let what = if folders == ["."] {
+            "the whole project".to_string()
+        } else {
+            folders.join(", ")
+        };
         return Ready {
             state: "empty".to_string(),
             summary: clip(&format!(
-                "0 documents indexed; the first lookup starts indexing {}.",
-                folders.join(", ")
+                "0 documents indexed; the first lookup starts indexing {what}."
             )),
             fix: Some(hints.index_call(&folders)),
         };

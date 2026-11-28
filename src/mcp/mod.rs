@@ -708,7 +708,7 @@ const STORELESS: &[&str] = &["detect_modality", "get_supported_formats"];
 
 /// Seconds a first lookup waits for the index it starts before it answers
 /// "building" (`STELE_FIRST_INDEX_WAIT_SECONDS`, default 10).
-fn first_index_wait() -> std::time::Duration {
+pub(crate) fn first_index_wait() -> std::time::Duration {
     let secs = std::env::var("STELE_FIRST_INDEX_WAIT_SECONDS")
         .ok()
         .and_then(|text| text.trim().parse::<f64>().ok())
@@ -808,13 +808,16 @@ fn prepare_lookup(
             Err(running) => running,
         };
         engine.release_store();
-        let waited = jobs.wait(&id, first_index_wait(), |_| {});
-        let reacquired = engine.reacquire_store();
-        if let Err(message) = reacquired {
-            return Err(tool_result(
-                &json::to_string(&Value::object(vec![("error", Value::string(message))])),
-                true,
-            ));
+        let waited = jobs.wait(&id, jobs.first_wait, |_| {});
+        // Only an ended job has let go of the store; taking it back while
+        // the job runs would wait for the whole build.
+        if matches!(waited, jobs::Waited::Ended) {
+            if let Err(message) = engine.reacquire_store() {
+                return Err(tool_result(
+                    &json::to_string(&Value::object(vec![("error", Value::string(message))])),
+                    true,
+                ));
+            }
         }
         return match waited {
             jobs::Waited::Ended => {
