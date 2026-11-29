@@ -4,10 +4,9 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 2.0.x   | Yes. Rust binary from the GitHub Release. |
-| 1.5.x   | Yes. Python package on PyPI. Source is the `python-legacy` branch. |
-| 0.10.x  | Security fixes only (upgrade recommended) |
-| < 0.10  | No                 |
+| 2.x     | Yes. Rust binary from the GitHub Release. Fixes land in the newest 2.x release. |
+| 1.5.x   | No. The Python package on PyPI is frozen and unsupported. It gets no fixes, security ones included. Move to 2.x ([MIGRATION.md](MIGRATION.md)). |
+| < 1.5   | No |
 
 ## Reporting a Vulnerability
 
@@ -45,7 +44,7 @@ The following are in scope:
 
 ### Out of Scope
 
-- Vulnerabilities in optional dependencies (Pillow, pymupdf, librosa, etc.) — report those upstream
+- Vulnerabilities in the frozen 1.x Python package or its dependencies: 1.x is unsupported; move to 2.x, which has no dependencies
 - Issues requiring local filesystem access (the project is designed for local-only use)
 - Performance issues (use GitHub Issues instead)
 

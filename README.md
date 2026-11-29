@@ -21,7 +21,7 @@ Everything runs offline. Stele does not bundle a model and never calls one; Tier
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/IronAdamant/stele-context/v2.6.0/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/IronAdamant/stele-context/v2.6.1/scripts/install.sh | sh
 ```
 
 On Windows run `scripts/install.ps1`, or download `stele-context-<target>` from the [releases](https://github.com/IronAdamant/stele-context/releases). From source: `cargo build --release` (Rust 1.89+). The binaries are `stele-context` and `stele-context-mcp`.
@@ -125,7 +125,7 @@ While a build runs, every tool that reads the store answers that way at once. A 
 `stele-context ready --json` prints one line and exits 0, run with the project as the working directory and the server's environment:
 
 ```json
-{"tool":"stele","version":"2.6.0","ready":false,"state":"building","summary":"Index job index-4120-1 running: 340/1019 files, started 10 s ago.","fix":"job_status job_id=\"index-4120-1\""}
+{"tool":"stele","version":"2.6.1","ready":false,"state":"building","summary":"Index job index-4120-1 running: 340/1019 files, started 10 s ago.","fix":"job_status job_id=\"index-4120-1\""}
 ```
 
 `state` is `missing`, `empty`, `building`, `stale` (git HEAD moved since the index was built), `ready` or `damaged`. It reads two small files beside the store (`store/summary.json`, `store/job.json`), never the snapshot, so it answers in milliseconds. Without `--json` it prints the state, the summary and the fix as text. The MCP `doctor` gives the same state, summary and fix in a few lines; `doctor full=true` is the whole report.
@@ -208,13 +208,13 @@ A `worktree_root` inside the server's own directory (a server started in a paren
 
 ## Coming from the Python 1.5 package
 
-The Python package stays on PyPI (`pip install stele-context` installs 1.5.x) and on the `python-legacy` branch. 2.x is this Rust binary: same tools, same results, faster. A 1.5 `stele_context.db` is copied into the native store on first open and left unmodified. [MIGRATION.md](MIGRATION.md) lists every difference.
+2.x is this Rust binary: same tools, same results, faster. The 1.x Python package still on PyPI is frozen, unsupported and not part of this repository; do not install it. A 1.5 `stele_context.db` is copied into the native store on first open and left unmodified. [MIGRATION.md](MIGRATION.md) lists every difference.
 
 ## Benchmarks
 
-Recorded on Linux 6.12.94+ x86_64, 4 vCPU, rustc 1.99.1, release build, 5 runs, rich 13.9.4 (496 documents after image indexing). The Python column is the recorded 1.5.1 floor from an 8 vCPU host (`bench/baseline/summary.json`). Every Rust median is strictly below that floor. CI re-checks startup with `stele-bench floor --group b1 --check-floor`.
+Recorded on Linux 6.12.94+ x86_64, 4 vCPU, rustc 1.99.1, release build, 5 runs, rich 13.9.4 (496 documents after image indexing). The floor column is the fixed speed floor in `bench/baseline/summary.json`: medians recorded once (4 Nov 2026, 8 vCPU host, from the 1.5.1 package) and never re-measured. Every Rust median is strictly below its floor. CI re-checks startup on Linux, macOS and Windows with `stele-bench floor --group b1 --check-floor`, and `stele-bench gate` fails a pull request that is slower than its base.
 
-| Command | Rust median | Rust min-max | Peak RSS | Python 1.5.1 median |
+| Command | Rust median | Rust min-max | Peak RSS | Floor median |
 |---|---:|---:|---:|---:|
 | `cli --version (startup)` | 1.8 ms | 1.7-2.5 | 10.5 MB | 79.4 ms |
 | `cli --help` | 1.7 ms | 1.7-1.8 | 10.6 MB | 75.7 ms |
@@ -241,12 +241,12 @@ Recorded on Linux 6.12.94+ x86_64, 4 vCPU, rustc 1.99.1, release build, 5 runs, 
 
 ```bash
 cargo fmt --check
-cargo test        # parity tests need PyPI stele-context==1.5.2 + pymupdf (see CONTRIBUTING.md)
+cargo test        # Rust only; no Python needed
 cargo build --release
-./target/release/stele-bench versus --binary ./target/release/stele-context --runs 3
+./target/release/stele-bench floor --binary ./target/release/stele-context --group b1 --runs 10 --check-floor
 ```
 
-`[dependencies]`, `[dev-dependencies]` and `[build-dependencies]` stay empty; `cargo_manifest_and_lock_are_std_only` enforces it. Python 1.5.2 is used only as the reference in tests and `stele-bench versus`; the binaries never start Python. See [CONTRIBUTING.md](CONTRIBUTING.md).
+`[dependencies]`, `[dev-dependencies]` and `[build-dependencies]` stay empty; `cargo_manifest_and_lock_are_std_only` enforces it. Nothing in the repository installs or starts Python; `tests/no_python_reference.rs` keeps it that way. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

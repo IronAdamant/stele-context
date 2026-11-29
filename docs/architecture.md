@@ -1,6 +1,6 @@
 # Technical Architecture
 
-The product on `main` is the Rust 2.0 binary in `src/`. The old Python 1.x version lives on the `python-legacy` branch and on PyPI (1.5.x).
+The product on `main` is the Rust 2.x binary in `src/`. The 1.x Python package still on PyPI is frozen, unsupported and not part of this repository. The 1.x module names in the design log below are history.
 
 This document records the behaviour the Rust port keeps (search, symbols, storage, MCP). Paths such as `stele_context/` and `engine.py` are the 1.x modules. On `main` the matching code is under `src/`. For getting started, see the [README](../README.md).
 
@@ -186,7 +186,7 @@ cargo build --release
   --binary ./target/release/stele-context --group b1 --runs 10 --check-floor
 ```
 
-The recorded Python 1.5.1 floor is `bench/baseline/summary.json`. Representative 1.x microbenchmarks (historical, single machine):
+The fixed speed floor is `bench/baseline/summary.json` (recorded once from 1.5.1, never re-measured). Representative 1.x microbenchmarks (historical, single machine):
 
 | Operation | Scale | Time | Throughput |
 |-----------|-------|------|------------|
@@ -248,7 +248,7 @@ The entries below document *why* particular design choices were made. Consult be
 - **mtime+size fast-path**: `file_unchanged(abs_path, stored_doc)` in `engine_utils.py` compares `st_mtime` and `st_size` against stored `last_modified` and `file_size` columns. When both match, `index_documents()`, `detect_changes_and_update()`, and `get_context()` skip the full file read + SHA-256 hash entirely. Falls back to full read when `file_size` is NULL (pre-migration data) or on stat error. The `documents` table stores `file_size INTEGER` (added via migration). Both `chunk_and_store()` and `detect_changes_unlocked()` persist mtime+size from `abs_path.stat()` after writes.
 - **Directory indexing**: `_expand_paths()` walks dirs, filters by chunker extensions, skips `.git`/`node_modules`/`__pycache__`/hidden dirs. Configurable via `skip_dirs` param.
 - **detect_changes scan_new**: `detect_changes_and_update(..., scan_new=True)` with `document_paths=None` walks `project_root` with `expand_paths()` and appends unindexed files to `new` with reason `New file (scan)` (does not index them). Default `scan_new=True` so new files are automatically discovered on each detect_changes call; pass `scan_new=False` to disable filesystem scanning.
-- **Tree-sitter code chunking**: `CodeChunker` tries tree-sitter for JS/TS, Java, C/C++, Go, Rust, Ruby, PHP when installed (`pip install stele-context[tree-sitter]`). Falls back to regex if not available. Uses `_DEFINITION_TYPES` dict to identify top-level node types per language. Grammar packages are lazy-loaded and cached. JS regex fallback pattern includes `module.exports`, `describe()`, `it()`/`test()` boundaries for Node.js modules and test files.
+- **Tree-sitter code chunking**: `CodeChunker` tries tree-sitter for JS/TS, Java, C/C++, Go, Rust, Ruby, PHP when installed (1.x only; 2.x has no tree-sitter and uses the regex path). Falls back to regex if not available. Uses `_DEFINITION_TYPES` dict to identify top-level node types per language. Grammar packages are lazy-loaded and cached. JS regex fallback pattern includes `module.exports`, `describe()`, `it()`/`test()` boundaries for Node.js modules and test files.
 - **Chunk history query**: `get_chunk_history(chunk_id=, document_path=, limit=)` exposes the `chunk_history` table via engine and both MCP servers. History tracks previous versions when the same chunk_id is updated in-place.
 
 ### Symbol graph

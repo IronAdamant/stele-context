@@ -1,6 +1,6 @@
 # Migrating from stele-context 1.5.x (Python) to 2.x (Rust)
 
-2.x is a std-only Rust rewrite of the Python package. The target is the unmodified PyPI release `stele-context==1.5.2`: the same tools, arguments and results. `tests/mcp_parity.rs` starts both MCP servers on the same trees and compares every call (values, structure and `isError`); a second test probes each item of the fifth verification round. Anything that still differs is listed on this page, in one of four groups:
+2.x is a std-only Rust rewrite of the Python package. The 1.x Python package still on PyPI is frozen, unsupported and not part of this repository. 2.x was built to match `stele-context==1.5.2`: the same tools, arguments and results. Until 2.6.0 the tests started 1.5.2 next to the Rust server and compared every call; since 2.6.1 nothing in this repository runs Python, and the recorded outputs in `parity/goldens/` (chunks, symbols, media) are what the tests check. Anything that differed from 1.5.2 is listed on this page, in one of four groups:
 
 - [Accepted differences](#accepted-differences): ruled on by the owner.
 - [Deliberate differences](#deliberate-differences): 2.x keeps the 1.5.2 function but not a Python defect, internal error text, or the Python packaging. Owner ruling: match function, not quirks.
@@ -9,23 +9,22 @@
 
 Open questions for the owner are at the end, under [Flagged for the owner](#flagged-for-the-owner).
 
-## Install and where the Python code is
+## Install
 
 | Item | 2.x |
 | --- | --- |
-| Install | GitHub Release binaries. `scripts/install.sh` (Linux, macOS) and `scripts/install.ps1` (Windows) download `stele-context` for `STELE_VERSION` (default `2.6.0`). Or `cargo build --release`. |
-| PyPI | `pip install stele-context` stays on 1.5.x. There is no 2.x wheel. A `v2.*` tag runs `.github/workflows/release-rust.yml` and does not upload to PyPI. |
-| 1.5.3 | The 1.5.3 wheel prints, on stderr, `2.0.0 is the Rust release: https://github.com/IronAdamant/stele-context/releases/tag/v2.0.0` and then runs the Python commands. It names 2.0.0, not 2.5.0. |
-| Python source | The 1.x package, its tests, and `publish.yml` are on the `python-legacy` branch. |
+| Install | GitHub Release binaries. `scripts/install.sh` (Linux, macOS) and `scripts/install.ps1` (Windows) download `stele-context` for `STELE_VERSION` (default `2.6.1`). Or `cargo build --release`. |
+| PyPI | `pip install stele-context` still gets the frozen 1.5.x package, which is unsupported. There is no 2.x wheel. A `v2.*` tag runs `.github/workflows/release-rust.yml` and does not upload to PyPI. |
+| 1.5.3 | The 1.5.3 wheel prints, on stderr, `2.0.0 is the Rust release: https://github.com/IronAdamant/stele-context/releases/tag/v2.0.0` and then runs the Python commands. It names 2.0.0, not the newest 2.x. |
 | Platforms | Release assets for `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, each with `stele-context` and `stele-context-mcp`. `install.sh` exits with `unsupported platform` elsewhere. |
-| Runtime | No Python, no extras, no shared libraries. `[dependencies]` is empty. Python is used only as the 1.5.2 reference in tests and `stele-bench versus`. |
+| Runtime | No Python, no extras, no shared libraries. `[dependencies]` is empty. No test, benchmark or CI step installs or starts Python. |
 
 ## What stays the same
 
-These match 1.5.2 and are covered by the parity tests unless noted.
+These match 1.5.2. Chunks, symbols and media are checked against the recorded goldens; the rest was checked against a running 1.5.2 up to 2.6.0.
 
 - **Names.** `stele-context` and `stele-context-mcp`; `stele-context serve-mcp` is the stdio server. MCP modes `lite` (default, 25 tools), `standard` (43) and `full` (61, with the 18 old singleton names). Handshake versions `2026-07-28`, `2025-11-25`, `2025-06-18`.
-- **Arguments.** Each tool accepts exactly the argument names its 1.5.2 function takes (the table in `src/mcp/signature.rs` is `inspect.signature` of the 1.5.2 callables), and the server fills in its own `agent_id` for the same write tools. Only the error text differs; see [Argument errors](#deliberate-differences).
+- **Arguments.** Each tool accepts exactly the argument names its 1.5.2 function takes (the table in `src/mcp/signature.rs` was taken from `inspect.signature` of the 1.5.2 callables), and the server fills in its own `agent_id` for the same write tools. Only the error text differs; see [Argument errors](#deliberate-differences).
 - **Project root.** Walking up from the working directory (resolved, as `Path.cwd().resolve()` does), the nearest `.git` (file or directory) or `.stele-context.toml` wins; an empty marker is enough. With neither there is no project root: document paths are stored as absolute paths, `project_root` is `null`, `detect_changes` does not scan for new files, and storage is `~/.stele-context` (`USERPROFILE` on Windows).
 - **Storage override order.** `--storage-dir`, then `storage_dir` in the config, then `STELE_CONTEXT_STORAGE_DIR`, then `<project>/.stele-context`.
 - **Configuration.** The `[stele-context]` table, or the top-level keys when the file has no such table (`data.get("stele-context", data)`). See [Configuration keys](#configuration-keys).
@@ -49,7 +48,7 @@ These match 1.5.2 and are covered by the parity tests unless noted.
 | Difference | 2.x | 1.5.2 |
 | --- | --- | --- |
 | SQLite fields in `doctor.db_health` | `journal_mode`, `synchronous`, `page_count`, `page_size`, `wal_autocheckpoint`, `busy_timeout_ms` are `null`; `wal_size_bytes` is the size of a legacy `stele_context.db-wal` or 0; `database_size_bytes` is snapshot + journal + `signatures.bin` + `bm25.bin` | SQLite pragmas and file sizes. The 2.x store is JSON, so there is no database to ask. |
-| Timestamps | Every time value (`indexed_at`, `created_at`, `searched_at`, ...) is the wall-clock time of the run and follows 1.5.2's rules; tests compare them within 180 s | Same rules, different moment |
+| Timestamps | Every time value (`indexed_at`, `created_at`, `searched_at`, ...) is the wall-clock time of the run and follows 1.5.2's rules | Same rules, different moment |
 | `store_embedding` `embedding` | Accepted as an alias of `vector` (1.5.2's own schema advertises `embedding`). The write is a normal embedding write: `stored: true`, and `insert_count` moves by one exactly as a `vector` write does | Its function takes `vector`, so the call raises `TypeError: ... unexpected keyword argument 'embedding'`, stores nothing, and the operation log counts a failure. Counters read after that call (`insert_count`, `recent_failures_1h`, `busy_ratio`, Tier-2 counts) therefore differ by that one write. |
 
 ## Deliberate differences
@@ -117,7 +116,7 @@ These match 1.5.2 and are covered by the parity tests unless noted.
 
 ## Where 1.5.2 itself varies
 
-- `detect_changes` `unchanged`, `modified` and `removed` come from a Python `set`, so their order changes with `PYTHONHASHSEED`. 2.x orders them its own way; the tests compare them as sets.
+- `detect_changes` `unchanged`, `modified` and `removed` come from a Python `set`, so their order changes with `PYTHONHASHSEED`. 2.x orders them its own way; compare them as sets.
 - `query` looks up the definitions and references of the first three identifiers of a Python `set`. With more than three identifiers in a query, which three 1.5.2 picks changes from run to run; 2.x takes the first three in query order.
 - `max_level` and `avg_connections` depend on random levels in both versions (1.5.2 gave 26.32 and 25.76 for two identical runs). `hnsw_span` follows the graph and matched 1.5.2 on every verification fixture.
 

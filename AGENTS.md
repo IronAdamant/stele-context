@@ -2,7 +2,7 @@
 
 Stele is a **local, persistent index** of your project: chunks, hybrid search (HNSW + BM25), symbol graph, and optional **Tier 2** semantics **you** supply (summaries or vectors). It does **not** bundle an embedding model.
 
-The product on this branch is the Rust 2.0 binary. The old Python 1.x version lives on the `python-legacy` branch and on PyPI (1.5.x).
+The product is the Rust 2.x binary. The 1.x Python package still on PyPI is frozen, unsupported and not part of this repository.
 
 ## Read first
 
@@ -44,7 +44,7 @@ Cold-start ritual (all on **MCP lite** by default):
 ## Tier 2 and chunk notes
 
 - **Tier 2 (lite):** `index` with `summaries`, **`bulk_store_summaries`**, **`llm_embed`**, **`enrichment_plan`** — improves hybrid search.
-- **Tier 2 (standard/full only):** `bulk_store_embeddings` — not on default lite MCP mode; set `STELE_MCP_MODE=standard` (or use CLI/Python API).
+- **Tier 2 (standard/full only):** `bulk_store_embeddings` — not on default lite MCP mode; set `STELE_MCP_MODE=standard` (or use the CLI).
 - **Chunk notes (standard/full only):** `bulk_store_chunk_agent_notes` — JSON or text tied to a `chunk_id` (facts, invariants). Shown in `get_context`; not a substitute for summaries for search vectors.
 
 ## Trust
@@ -59,7 +59,7 @@ Use **`working_tree=true`** on `agent_grep`, `search_text`, `search`, and `query
 
 `stale_chunks` defaults to `threshold=0.3`. On active codebases this can produce hundreds of warnings. Use **`threshold=0.5`** for direct-dependency changes only, or **`threshold=0.64`** for transitive changes. You can also pass **`max_age_seconds=86400`** to ignore ancient transitive staleness.
 
-**MCP mode note:** `stale_chunks` is **not** on default **lite** mode — use `STELE_MCP_MODE=standard` (or full), or call the Python/CLI path. Lite still covers day-to-day ritual via `doctor` / `detect_changes` / `get_context` trust hints.
+**MCP mode note:** `stale_chunks` is **not** on default **lite** mode — use `STELE_MCP_MODE=standard` (or full), or call the CLI. Lite still covers day-to-day ritual via `doctor` / `detect_changes` / `get_context` trust hints.
 
 ## Scope (zero-dep core)
 
@@ -146,13 +146,13 @@ bash scripts/fetch_corpora.sh
   --binary target/release/stele-context --group b1 --runs 10 --check-floor
 ```
 
-`stele-context` prints JSON by default (`--human` for text). `--version` prints `stele-context 2.6.0`. `stele-context serve-mcp` speaks newline JSON-RPC. Lite lists 26 tools, standard 44, full 62. `stele-context ready --json` prints one line: is the index ready, and the fix (2.6). Full mode runs the 18 old singleton names by routing them to the current tools.
+`stele-context` prints JSON by default (`--human` for text). `--version` prints `stele-context 2.6.1`. `stele-context serve-mcp` speaks newline JSON-RPC. Lite lists 26 tools, standard 44, full 62. `stele-context ready --json` prints one line: is the index ready, and the fix (2.6). Full mode runs the 18 old singleton names by routing them to the current tools.
 
-Fixture goldens live in `parity/goldens/`. `cargo test` checks chunks and symbols against `fixtures.json`. `bash scripts/fetch_corpora.sh` fills `parity/.cache` so the rich 13.9.4 and flask 3.1.0 round-trip tests run. Historical timings are `bench/baseline/` and `bench/rust-b1.json`.
+Fixture goldens live in `parity/goldens/`. `cargo test` checks chunks and symbols against `fixtures.json`. `bash scripts/fetch_corpora.sh` fills `parity/.cache` so the rich 13.9.4 and flask 3.1.0 round-trip tests run. No test, benchmark or CI step installs or starts Python; `tests/no_python_reference.rs` fails if one does. Speed has two gates: the B1 fixed speed floor (`bench/baseline/summary.json`, recorded once and never re-measured) on every OS, and `benchmark-gate`, which fails a pull request that is slower than its base. `bench/rust-b1.json` is a recorded Rust run.
 
 ### Adding a language
 
 1. Add the extension to `src/walk.rs` (`CODE_EXTENSIONS` or `TEXT_EXTENSIONS`) and to `src/chunk/patterns.rs` if chunk boundaries are not the JavaScript pattern.
-2. Teach `src/symbols/` to emit the same names, kinds, roles, lines, and containers as the 1.5.2 `SymbolExtractor`. The fixture golden is `parity/goldens/fixtures.json`.
+2. Teach `src/symbols/` to emit names, kinds, roles, lines, and containers in the shape the existing extractors use. Add a fixture under `parity/fixtures/` and its expected rows to `parity/goldens/fixtures.json` on purpose, with the reason in the CHANGELOG.
 3. The shared scanner in `src/lang/scan.rs` already round-trips other extensions. A dedicated grammar replaces that scanner only when it still renders the original bytes, including the corpus cache.
 4. Re-run `cargo test`.
