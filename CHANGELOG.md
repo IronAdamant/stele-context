@@ -1,3 +1,24 @@
+## [2.6.1] - 2026-11-29
+
+Owner decision: Stele 2.x is the Rust binary, and the old Python 1.x implementation is no longer used anywhere in this repository, not even as a test reference. The 1.x Python package still on PyPI is frozen, unsupported and not part of this repository. No feature of the binary changes; Python as a language Stele indexes is untouched.
+
+### Removed
+
+- **CI no longer installs Python.** The `rust.yml` step that installed `stele-context[mcp]==1.5.2` and PyMuPDF from PyPI is gone, and so is the "Same corpus versus Python 1.5.2" step.
+- **`stele-bench versus`** (timed the binary against a running 1.5.2) and its Python locator (`src/bin/stele-bench/python.rs`, `versus.rs`).
+- **Tests that started Python:** `tests/mcp_parity.rs` (every MCP and CLI call compared with a running 1.5.2 server, and the fifth verification round's items), `src/engine/parity_test.rs` (migration of a database written by 1.5.2; the CLI and tool suites on a one-file project), `src/oracle.rs`, and the unit tests that compared with Python: the semantic fingerprint, query identifier extraction, argument binding of every tool, `doctor.python` against a started interpreter, reading a SQLite table written by Python's `sqlite3`, and zlib bytes against Python's `zlib` (the Rust compress/inflate round trip stays).
+- **1.x release documents:** `release/pypi-1.5.3/NOTICE.md`, `docs/release-automation.md`, `docs/grok-build-release-capabilities-request.md`, and the 1.x half of `docs/release-2.0.md`. No document points at the deleted `python-legacy` branch any more (old entries below keep their wording).
+
+### What still guards behaviour
+
+- The recorded goldens stay as fixed fixtures and are checked by `cargo test` without Python: chunks and symbols against `parity/goldens/fixtures.json`, media indexing against `parity/goldens/media.json`, and the rich 13.9.4 / flask 3.1.0 round trips when `scripts/fetch_corpora.sh` has filled `parity/.cache`.
+- Speed: the B1 fixed speed floor (`stele-bench floor --check-floor` against the recorded medians in `bench/baseline/summary.json`, on Linux, macOS and Windows) and `benchmark-gate` (each pull request against its base, 16 interleaved runs). A release still must not get slower.
+- **New: `tests/no_python_reference.rs`** fails if a workflow, `src/` (the benchmark tool included), `tests/` or `scripts/` installs or starts a Python interpreter or uses the 1.x package, or if any file but this changelog names the deleted branch.
+
+### Changed
+
+- `SECURITY.md`: 1.5.x is not supported. `STABILITY.md` no longer lists the 1.x Python classes. `llms.txt` said 2.3.0; it says 2.6.1.
+
 ## [2.6.0] - 2026-11-29
 
 From a field report of two days on a 400,000-line Rust workspace behind Mem-Harness, with up to sixty agents: the index there was empty, `find_definition` answered with zero definitions, and twelve agents read that as "the symbol does not exist". [MIGRATION.md](MIGRATION.md) lists each change against 1.5.2. Also in this release: friction from an A/B run on a 4k-line Python project (agents with and without the tools, 2026-11-21), and from one renaming a class across sqlglot (2026-11-22).
