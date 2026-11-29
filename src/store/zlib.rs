@@ -643,25 +643,5 @@ mod tests {
         let compressed = compress(sample);
         let plain = crate::media::zlib_decode(&compressed);
         assert_eq!(plain.as_deref(), Some(sample));
-        let mut child = std::process::Command::new(crate::oracle::plain())
-            .arg("-c")
-            .arg("import sys,zlib; sys.stdout.buffer.write(zlib.compress(sys.stdin.buffer.read()))")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .expect("python");
-        {
-            use std::io::Write;
-            child.stdin.as_mut().unwrap().write_all(sample).unwrap();
-        }
-        let done = child.wait_with_output().unwrap();
-        if compressed != done.stdout {
-            panic!(
-                "zlib bytes for {} ours {:02x?} py {:02x?}",
-                String::from_utf8_lossy(sample),
-                compressed,
-                done.stdout
-            );
-        }
     }
 }

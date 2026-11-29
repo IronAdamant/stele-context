@@ -96,4 +96,4 @@ jobs:
           gh release create "$tag" dist/* \
             --repo "${{ github.repository }}" \
             --title "stele-context $tag" \
-            --notes "Rust binaries for $tag. There is no PyPI package for 2.x. The Python 1.5 line stays on PyPI as a pointer release."
+            --notes "Rust binaries for $tag. There is no PyPI package for 2.x. The old Python 1.x package on PyPI is frozen, unsupported and not built from this repository."

@@ -43,9 +43,9 @@ For questions or to contribute Grok-specific adapters, open an issue.
 
 Rust 2.x: push an annotated `v2.*` tag. `.github/workflows/release-rust.yml` builds the binaries and creates the GitHub Release. It does not upload to PyPI.
 
-Python 1.x: the old Python 1.x version lives on the `python-legacy` branch and on PyPI (1.5.x). A future 1.x publish is a `v1.*` tag pushed from that branch. `publish.yml` lives there.
+There is no 1.x release from this repository. The 1.x Python package still on PyPI is frozen and unsupported.
 
-Future Grok Build agents can perform complete releases (version bump + changelog + tag + PyPI) with minimal human intervention once:
+Future Grok Build agents can perform complete releases (version bump + changelog + tag) with minimal human intervention once:
 - A `create_release` action becomes available in the GitHub MCP tools, or
 - The agent is granted appropriate repository permissions.
 

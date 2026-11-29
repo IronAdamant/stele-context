@@ -8,8 +8,6 @@ mod name_variants;
 mod ops;
 pub mod overlay;
 mod own_body;
-#[cfg(test)]
-mod parity_test;
 pub(crate) mod progress;
 mod python_mentions;
 mod query;

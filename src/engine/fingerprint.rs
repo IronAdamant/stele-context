@@ -306,61 +306,6 @@ fn count_comment(text: &str) -> usize {
         + text.matches("\"\"\"").count()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::process::Command;
-
-    #[test]
-    fn matches_python_semantic_fingerprint() {
-        let text = "def classify(n):\n    return n + 1\n";
-        let rust = embed_text(text);
-        let script = r#"
-import json, sys
-from stele_context.llm_embedding import embed
-print(json.dumps(embed(sys.stdin.read())))
-"#;
-        let mut child = Command::new(crate::oracle::reference())
-            .arg("-c")
-            .arg(script)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("python");
-        use std::io::Write;
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(text.as_bytes())
-            .unwrap();
-        let done = child.wait_with_output().unwrap();
-        assert!(
-            done.status.success(),
-            "python embed failed
-{}",
-            String::from_utf8_lossy(&done.stderr)
-        );
-        let value = crate::json::parse(&String::from_utf8_lossy(&done.stdout)).unwrap();
-        let crate::json::Value::Array(rows) = value else {
-            panic!("vec")
-        };
-        assert_eq!(rows.len(), rust.len());
-        for (index, (got, expect)) in rust.iter().zip(rows).enumerate() {
-            let expect = match expect {
-                crate::json::Value::Float(n) => n,
-                crate::json::Value::Int(n) => n as f64,
-                _ => 0.0,
-            };
-            assert!(
-                (got - expect).abs() < 1e-6,
-                "dim {index} rust {got} python {expect}"
-            );
-        }
-    }
-}
-
 fn count_strings(text: &str) -> usize {
     let bytes = text.as_bytes();
     let mut count = 0usize;

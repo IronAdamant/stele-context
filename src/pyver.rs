@@ -279,24 +279,4 @@ mod tests {
             Some("3.13.15")
         );
     }
-
-    /// The value 1.5.2 would report for the reference interpreter: run it
-    /// (test only) and compare with the file-based lookup of that same
-    /// interpreter.
-    #[test]
-    fn matches_the_reference_interpreter() {
-        let bin = crate::oracle::plain();
-        let out = std::process::Command::new(bin)
-            .args([
-                "-c",
-                "import sys; print(sys.executable); print(sys.version.split()[0])",
-            ])
-            .output()
-            .expect("python");
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut lines = text.lines();
-        let exe = PathBuf::from(lines.next().unwrap_or("").trim());
-        let expect = lines.next().unwrap_or("").trim().to_string();
-        assert_eq!(version_of(&exe).as_deref(), Some(expect.as_str()));
-    }
 }

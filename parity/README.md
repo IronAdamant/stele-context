@@ -6,4 +6,4 @@
 
 `goldens/extensions.json` is the 1.5.2 extension inventory. It is kept as a record. Nothing in the Rust crate imports it.
 
-The old Python 1.x version lives on the `python-legacy` branch and on PyPI (1.5.x). The Python harness that wrote these goldens is on that branch.
+The goldens are fixed recorded answers, the results this tool has always given. They were first written by the 1.5.2 package, which is frozen and not part of this repository; no test runs it. Change a golden only on purpose, with the reason in the CHANGELOG.

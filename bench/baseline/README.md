@@ -1,4 +1,6 @@
-# stele-context Python baseline (measured 4 Nov 2026, AEDT)
+# stele-context fixed speed floor (recorded 4 Nov 2026, AEDT)
+
+These numbers are fixed. They were recorded once from the 1.5.1 package, which is frozen and not part of this repository, and are not re-measured. `stele-bench floor --check-floor` reads `summary.json`.
 
 Target: stele-context 1.5.1 from PyPI, extra [mcp] with mcp 1.30.0 (1.5.1 fails on mcp 2.x).
 Sample: Textualize/rich v13.9.4 GitHub tarball (526 files, 475 docs indexed, 1097 chunks).

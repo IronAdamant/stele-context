@@ -2,7 +2,7 @@
 
 Stele Context is built for **software agents** that work inside a codebase over **many chat sessions**. The goal is simple to state and hard to do well: **find the right slices of the project when you need them**, without re-reading whole trees every time, and **keep that knowledge retrievable** after the current session ends.
 
-The old Python 1.x version lives on the `python-legacy` branch and on PyPI (1.5.x).
+Stele 2.x is the Rust binary. The 1.x Python package still on PyPI is frozen, unsupported and not part of this repository.
 
 ## Why zero required dependencies
 

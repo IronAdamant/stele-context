@@ -2,7 +2,7 @@
 
 This document is for LLM agents (and humans wiring MCP or HTTP) operating in a repository across multiple sessions. It describes a practical path from a cold repo to fast retrieval, using the Rust CLI and MCP tools.
 
-The old Python 1.x version lives on the `python-legacy` branch and on PyPI (1.5.x).
+Stele 2.x is the Rust binary. The 1.x Python package still on PyPI is frozen, unsupported and not part of this repository.
 
 ## Mental model
 

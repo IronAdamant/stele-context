@@ -20,15 +20,13 @@ pub(crate) struct Sample {
 
 pub(crate) fn base_env() -> HashMap<String, String> {
     let mut env: HashMap<String, String> = std::env::vars().collect();
-    env.remove("PYTHONPATH");
     env.remove("STELE_CONTEXT_STORAGE_DIR");
     env.insert("STELE_MCP_MODE".to_string(), "lite".to_string());
     env
 }
 
-/// One finished child: wall time from spawn to exit, and both pipes in full.
-pub(crate) struct Captured {
-    pub wall_ms: f64,
+/// One finished child: its exit status and both pipes in full.
+struct Captured {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -44,8 +42,7 @@ pub(crate) fn run_command(
     if !delay.is_zero() {
         thread::sleep(delay);
     }
-    let done = capture(argv, cwd, env, None)?
-        .ok_or_else(|| format!("{}: pipe reader stopped", argv[0]))?;
+    let done = capture(argv, cwd, env)?;
     Ok(Sample {
         wall_ms: started.elapsed().as_secs_f64() * 1000.0,
         out_bytes: done.stdout.len(),
@@ -55,15 +52,8 @@ pub(crate) fn run_command(
     })
 }
 
-/// Runs `argv` with stdin closed and both pipes read to the end. With a
-/// `timeout` the child is killed once it passes, and the result is `None`.
-pub(crate) fn capture(
-    argv: &[String],
-    cwd: &Path,
-    env: &HashMap<String, String>,
-    timeout: Option<Duration>,
-) -> Result<Option<Captured>, String> {
-    let started = Instant::now();
+/// Runs `argv` with stdin closed and both pipes read to the end.
+fn capture(argv: &[String], cwd: &Path, env: &HashMap<String, String>) -> Result<Captured, String> {
     let mut child = Command::new(&argv[0])
         .args(&argv[1..])
         .current_dir(cwd)
@@ -87,31 +77,24 @@ pub(crate) fn capture(
     let mut out = None;
     let mut err = None;
     while out.is_none() || err.is_none() {
-        let next = match timeout {
-            Some(limit) => rx
-                .recv_timeout(limit.saturating_sub(started.elapsed()))
-                .ok(),
-            None => rx.recv().ok(),
-        };
-        match next {
-            Some((true, bytes)) => out = Some(bytes),
-            Some((false, bytes)) => err = Some(bytes),
-            None => {
+        match rx.recv() {
+            Ok((true, bytes)) => out = Some(bytes),
+            Ok((false, bytes)) => err = Some(bytes),
+            Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Ok(None);
+                return Err(format!("{}: pipe reader stopped", argv[0]));
             }
         }
     }
     let status = child
         .wait()
         .map_err(|err| format!("wait {}: {err}", argv[0]))?;
-    Ok(Some(Captured {
-        wall_ms: started.elapsed().as_secs_f64() * 1000.0,
+    Ok(Captured {
         status,
         stdout: out.unwrap_or_default(),
         stderr: err.unwrap_or_default(),
-    }))
+    })
 }
 
 pub(crate) fn run_ok(

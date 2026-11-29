@@ -2,7 +2,7 @@
 
 Local context cache for LLM agents. 100% offline, zero crates.
 
-The product is the Rust 2.0 binary (`stele-context`, `stele-context-mcp`). The old Python 1.x version lives on the `python-legacy` branch and on PyPI (1.5.x).
+The product is the Rust 2.x binary (`stele-context`, `stele-context-mcp`). The 1.x Python package still on PyPI is frozen, unsupported and not part of this repository.
 
 ## Purpose
 
@@ -27,7 +27,7 @@ src/lib.rs
   \-- bin/stele-bench/ -- floor check and D13 gate (not a release asset)
 
 parity/fixtures and parity/goldens are the fixture corpus the tests read.
-bench/baseline is the recorded Python 1.5.1 floor.
+bench/baseline is the fixed speed floor (recorded medians, never re-measured).
 ```
 
 ## Load-bearing invariants
@@ -35,6 +35,7 @@ bench/baseline is the recorded Python 1.5.1 floor.
 Changes that violate any of these break the project's basis. Do not relax without explicit discussion.
 
 - **Zero crates.** `[dependencies]`, `[dev-dependencies]`, and `[build-dependencies]` stay empty. `Cargo.lock` lists only `stele-context`. `cargo_manifest_and_lock_are_std_only` enforces it.
+- **No Python.** No workflow, test, benchmark or script installs or starts Python or the old 1.x package; the goldens and the speed floor are fixed recorded files. `tests/no_python_reference.rs` enforces it. (Python as a language Stele indexes is a feature and stays.)
 - **JSON only.** Index state is JSON. Do not introduce pickle or another binary object format.
 - **mtime+size fast path for unchanged files.** Index and detect skip a full read when size and mtime match. That is the core memory feature.
 - **Path handling at the CLI boundary.** Storage is worktree-consistent. `--storage-dir` and `STELE_CONTEXT_STORAGE_DIR` are the overrides.
@@ -42,7 +43,7 @@ Changes that violate any of these break the project's basis. Do not relax withou
 
 ## Design decisions
 
-The design log (ranking, chunk boundaries, symbol rules) lives in [`docs/architecture.md`](docs/architecture.md#design-decisions-log). The 1.x module names in that log are the Python tree on `python-legacy`. On this branch the matching code is under `src/`.
+The design log (ranking, chunk boundaries, symbol rules) lives in [`docs/architecture.md`](docs/architecture.md#design-decisions-log). The 1.x module names in that log are history; the matching code is under `src/`.
 
 ## Module boundaries
 

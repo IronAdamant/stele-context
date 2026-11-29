@@ -10,6 +10,12 @@ Chronological record of development activity on Stele Context, maintained for LL
 - README `tools/list` sizes match the current lite, standard and full responses (9,982, 13,982 and 18,367 bytes with everything on).
 - `npm/stele-context/package.json` is `private`. No workflow publishes it. Install stays GitHub release binaries and `pip install stele-context` for 1.5.x.
 
+## 2026-11-29 - 2.6.1: no Python anywhere
+
+- Owner decision: the 1.x Python package is not used as a reference any more. CI no longer installs `stele-context==1.5.2` or PyMuPDF; `stele-bench versus`, `tests/mcp_parity.rs`, `src/engine/parity_test.rs`, `src/oracle.rs` and the unit tests that started Python are gone.
+- The recorded goldens (`parity/goldens/fixtures.json`, `media.json`) and the fixed speed floor (`bench/baseline/summary.json`) stay; no Python runs to check them.
+- `tests/no_python_reference.rs` fails if Python or the 1.x package comes back.
+
 ## 2026-11-29 - 2.6.0: an empty index, jobs, ready
 
 - `src/mcp/jobs.rs`: one index job at a time, a thread with its own `Engine` on the same storage. The server's engine releases the store while it waits (`Jobs::wait`), and takes it back only after the job ended: taking it while the job holds it waits for the whole build. `busy_answer` answers "building" for every store tool while a job (or another process's fresh heartbeat) runs, before the store is touched.
@@ -33,9 +39,8 @@ Chronological record of development activity on Stele Context, maintained for LL
 ## 2026-11-04 - main is the Rust crate
 
 - Removed the Python package, Python tests, parity and bench runners, and the PyPI workflow from `main`.
-- `python-legacy` keeps that tree. `publish.yml` there still releases a pushed `v1.*` tag.
+- The 1.x tree was kept on a separate branch at the time; that branch was deleted on 2026-11-29.
 - Rust tests still read `parity/fixtures` and `parity/goldens`. The D13 gate and the B1 floor run as `stele-bench`.
-- The old Python 1.x version lives on the `python-legacy` branch and on PyPI (1.5.x).
 
 ## 2026-11-04 - Real media fixture and symbol edges
 

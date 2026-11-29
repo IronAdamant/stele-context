@@ -2,7 +2,7 @@
 
 Thank you for your interest in contributing to Stele Context. This document is the contributor guide.
 
-The product is the Rust binary. The old Python 1.x version lives on the `python-legacy` branch and on PyPI (1.5.x).
+The product is the Rust binary. The 1.x Python package still on PyPI is frozen, unsupported and not part of this repository.
 
 ## Table of Contents
 
@@ -96,7 +96,7 @@ cargo test
 
 The fetch step is optional. Corpus round-trip tests skip when `parity/.cache` is absent, and they run when it is present.
 
-`cargo test` runs the parity tests against the reference: unmodified PyPI `stele-context==1.5.2` with PyMuPDF (`pip install 'stele-context[mcp]==1.5.2' 'pymupdf>=1.23,<2'`). Set `STELE_PARITY_PYTHON` to that interpreter, or put it first on PATH as `python3` or `python`. A parity test that cannot find it fails; it does not skip. `stele-bench versus --binary target/release/stele-context` times the same corpus against 1.5.2. Python is only the test oracle; the binaries never start it.
+`cargo test` needs nothing but Rust. No test installs or starts Python: chunk, symbol and media tests compare against the recorded goldens in `parity/goldens`, and `tests/no_python_reference.rs` fails if a workflow, test, benchmark or script starts a Python interpreter or uses the old 1.x package. Speed is guarded by `stele-bench floor --check-floor` (fixed medians in `bench/baseline/summary.json`) and by `stele-bench gate` (each pull request against its base).
 
 ### Writing Tests
 
@@ -221,7 +221,7 @@ Thank you for contributing to Stele Context.
 
 Rust 2.x tags run `.github/workflows/release-rust.yml` and attach binaries to a GitHub Release. They do not publish to PyPI.
 
-A 1.x tag is cut from `python-legacy`. `publish.yml` on that branch uploads the sdist. See [docs/release-2.0.md](docs/release-2.0.md).
+There is no 1.x release from this repository. The 1.x Python package still on PyPI is frozen and unsupported. See [docs/release-2.0.md](docs/release-2.0.md).
 
 ## Local build artifacts
 
