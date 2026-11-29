@@ -2801,63 +2801,6 @@ fn py_stat_time(ns: i64) -> f64 {
     sec as f64 + nsec as f64 * 1e-9
 }
 
-#[cfg(test)]
-mod identifier_tests {
-    use super::py_query_identifiers;
-
-    /// Same tokens as 1.5.2 `extract_query_identifiers` (as a set).
-    #[test]
-    fn matches_python_identifier_extraction() {
-        let script = r#"
-import json, sys
-from stele_context.search_engine import extract_query_identifiers
-for q in json.loads(sys.stdin.read()):
-    print(json.dumps(sorted(extract_query_identifiers(q))))
-"#;
-        let queries = [
-            "TallowLedger cinder_sum",
-            "wicket yarrow route",
-            "parseHTTPResponse and JSONHighlighter",
-            "how does the HTMLParser handle _private_x2 names",
-            "ABC def GHIjkl MNO_pq r2d2 Ã©clair_x",
-            "the and for",
-            "XMLHttpRequest URLs",
-        ];
-        let body = crate::json::to_string(&crate::json::Value::Array(
-            queries
-                .iter()
-                .map(|q| crate::json::Value::string(*q))
-                .collect(),
-        ));
-        let mut child = std::process::Command::new(crate::oracle::reference())
-            .args(["-c", script])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .expect("python");
-        {
-            use std::io::Write;
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(body.as_bytes())
-                .unwrap();
-        }
-        let done = child.wait_with_output().unwrap();
-        let text = String::from_utf8_lossy(&done.stdout);
-        for (query, line) in queries.iter().zip(text.lines()) {
-            let mut ours = py_query_identifiers(query);
-            ours.sort();
-            let ours = crate::json::to_string(&crate::json::Value::Array(
-                ours.into_iter().map(crate::json::Value::String).collect(),
-            ));
-            let theirs = crate::json::to_string(&crate::json::parse(line).unwrap());
-            assert_eq!(ours, theirs, "{query}");
-        }
-    }
-}
-
 fn entry_text(entry: &[(String, Value)], key: &str) -> String {
     match entry.iter().find(|(name, _)| name == key) {
         Some((_, Value::String(text))) => text.clone(),

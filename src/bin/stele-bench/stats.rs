@@ -76,8 +76,8 @@ pub(crate) fn median_ci(values: &[f64]) -> Result<(f64, f64), String> {
     Ok((ordered[rank - 1], ordered[n - rank]))
 }
 
-pub(crate) fn beats_floor(candidate_median: f64, python_median: f64) -> bool {
-    candidate_median < python_median
+pub(crate) fn beats_floor(candidate_median: f64, floor_median: f64) -> bool {
+    candidate_median < floor_median
 }
 
 pub(crate) fn regression(baseline: &[f64], candidate: &[f64]) -> Result<Verdict, String> {

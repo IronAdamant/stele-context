@@ -3,7 +3,7 @@
 # name, benchmark-gate, so it can be required.
 #
 # The gate builds the Rust binaries of the base and head commits. It does
-# not install a Python package.
+# not install or start anything else.
 
 name: Benchmark gate
 

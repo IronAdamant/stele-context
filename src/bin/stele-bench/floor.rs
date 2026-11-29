@@ -1,4 +1,5 @@
-//! Hard floor against the recorded Python 1.5.1 medians.
+//! Fixed speed floor: a binary must beat the recorded medians in
+//! `bench/baseline/summary.json` (measured once, 4 Nov 2026, never re-run).
 
 use crate::jsonutil::{as_array, as_f64, as_str, object_get};
 use crate::proc::{self, Sample};
@@ -269,10 +270,10 @@ pub(crate) fn run(args: FloorArgs) -> Result<i32, String> {
     if args.check_floor {
         let mut failed = Vec::new();
         for (spec, row) in selected.iter().zip(summaries.iter()) {
-            let python = floor[spec.floor];
-            if !beats_floor(row.median_ms, python) {
+            let limit = floor[spec.floor];
+            if !beats_floor(row.median_ms, limit) {
                 failed.push(format!(
-                    "{}: {:.1} ms >= python {python:.1} ms",
+                    "{}: {:.1} ms >= floor {limit:.1} ms",
                     spec.name, row.median_ms
                 ));
             }

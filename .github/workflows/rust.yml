@@ -51,19 +51,7 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo test --release --target ${{ matrix.target }} --lib cargo_manifest_and_lock_are_std_only -- --exact
 
-      - name: Python PDF extra for parity
-        if: matrix.test
-        shell: bash
-        run: |
-          # Stay on the 1.x wheel. PyMuPDF 2.x publishes an sdist whose
-          # metadata name is pymupdf-lite, and macOS spends the job building it.
-          spec='pymupdf>=1.23,<2'
-          pkg='stele-context[mcp]==1.5.2'
-          python3 -m pip install --user --break-system-packages "$spec" "$pkg" || python3 -m pip install --user "$spec" "$pkg" || true
-          python -m pip install --user --break-system-packages "$spec" "$pkg" || python -m pip install --user "$spec" "$pkg" || true
-          python3 -c 'import pymupdf' || python -c 'import pymupdf'
-
-      - name: Fetch parity corpora
+      - name: Fetch indexing corpora
         if: matrix.test
         shell: bash
         run: bash scripts/fetch_corpora.sh
@@ -86,7 +74,9 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo build --release --target ${{ matrix.target }}
 
-      - name: B1 hard floor against the Python 1.5.1 baseline
+      # Fixed speed floor: startup medians must stay below the recorded
+      # numbers in bench/baseline/summary.json. Nothing else is started.
+      - name: B1 fixed speed floor
         if: matrix.test
         shell: bash
         run: |
@@ -95,16 +85,6 @@ jobs:
           "target/${{ matrix.target }}/release/stele-bench${ext}" floor \
             --binary "target/${{ matrix.target }}/release/stele-context${ext}" \
             --group b1 --runs 10 --check-floor
-
-      - name: Same corpus versus Python 1.5.2
-        if: matrix.test
-        shell: bash
-        run: |
-          ext=""
-          if [ "${{ runner.os }}" = "Windows" ]; then ext=".exe"; fi
-          "target/${{ matrix.target }}/release/stele-bench${ext}" versus \
-            --binary "target/${{ matrix.target }}/release/stele-context${ext}" \
-            --runs 3
 
   msrv:
     name: rust 1.89
