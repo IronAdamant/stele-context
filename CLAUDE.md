@@ -80,7 +80,7 @@ Default MCP mode is **lite** (`STELE_MCP_MODE=lite`): high-leverage tools only. 
 5. get_search_history / get_session_read_files  → avoid re-search / re-read
 ```
 
-After edits: `detect_changes` (or `query`/`agent_grep` with `working_tree=true`) and re-index changed files.
+After edits and commits, lookups refresh the index themselves before they answer (2.7, `index_refreshed`). `detect_changes` still lists what changed.
 
 ### Grep-first for exact work
 

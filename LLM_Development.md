@@ -10,6 +10,13 @@ Chronological record of development activity on Stele Context, maintained for LL
 - README `tools/list` sizes match the current lite, standard and full responses (9,982, 13,982 and 18,367 bytes with everything on).
 - `npm/stele-context/package.json` is `private`. No workflow publishes it. Install stays GitHub release binaries and `pip install stele-context` for 1.5.x.
 
+## 2026-12-11 - 2.7.0: no stale answer in silence
+
+- `src/engine/fresh.rs`: `Engine::drift` (HEAD against `indexed_head`; one `read_dir` per folder with indexed files, compared by size and mtime, new files of an indexed kind) and `Engine::refresh` (the indexed roots after a HEAD move, else the changed files and the folders with new ones; a `Progress` with the lookup's wait as its time limit). New files a walk leaves out (ignored) are remembered in `Engine::not_indexed` for the process.
+- `src/mcp/mod.rs`: `prepare_lookup` returns `Prepared` (`index_built`, `index_refreshed`, `index_behind`); `refresh_before_lookup` starts an index job for an unfinished refresh and answers "building" with `index_behind`. `src/cli.rs` refreshes before `LOOKUP_COMMANDS` and uses `overlay::auto_worktree` for read commands in a worktree.
+- `src/readiness.rs`: no `stale` state; `of_worktree` for a linked worktree. `doctor` (MCP short, CLI report) reads the main index in a worktree.
+- `drop_unseen` and `index_if_unchanged` compare folder prefixes with `/` on both sides (`folder_prefixes`, `under_any`); `index` records `indexed_head` only when its paths cover every indexed root (`covers_roots`).
+
 ## 2026-11-29 - 2.6.1: no Python anywhere
 
 - Owner decision: the 1.x Python package is not used as a reference any more. CI no longer installs `stele-context==1.5.2` or PyMuPDF; `stele-bench versus`, `tests/mcp_parity.rs`, `src/engine/parity_test.rs`, `src/oracle.rs` and the unit tests that started Python are gone.

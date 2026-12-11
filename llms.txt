@@ -1,8 +1,8 @@
 # stele-context
 
-Local context cache for coding agents. Version 2.6.1 is a std-only Rust binary. The 1.x Python package still on PyPI is frozen, unsupported and not part of this repository.
+Local context cache for coding agents. Version 2.7.0 is a std-only Rust binary. The 1.x Python package still on PyPI is frozen, unsupported and not part of this repository.
 
-Install: GitHub Release assets for v2.6.1, or scripts/install.sh and scripts/install.ps1.
+Install: GitHub Release assets for v2.7.0, or scripts/install.sh and scripts/install.ps1.
 Commands: doctor, index, detect, search, query, agent-grep, find-definition, find-references.
 MCP: stele-context serve-mcp. Default mode is lite. Set STELE_MCP_MODE=standard or full.
 No embedding model is bundled. Summaries and vectors are supplied by the caller.

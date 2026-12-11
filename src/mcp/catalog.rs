@@ -8,7 +8,7 @@
 
 /// One line per tool: what it is for and, where it matters, its default.
 const DESCRIPTIONS: &[(&str, &str)] = &[
-    ("index", "Build or refresh the index (default: the project's source folders; unchanged files skipped). Blocks until done; waitSeconds returns early with a job_id."),
+    ("index", "Build the index or add folders (default: the project's source folders; unchanged files skipped). Lookups refresh it after commits and edits themselves. Blocks until done; waitSeconds returns early with a job_id."),
     ("job_status", "Wait for an index job; returns when it ends (waitSeconds=0: progress now). Call once, do not poll."),
     ("remove", "Drop a file from the index."),
     ("detect_changes", "What changed since the last index? Lists and re-indexes modified, new and removed files."),

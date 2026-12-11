@@ -1,6 +1,6 @@
 {
   "name": "stele-context",
-  "version": "2.6.1",
+  "version": "2.7.0",
   "private": true,
   "description": "Launcher for the stele-context 2.0 Rust binary. This package does not ship a Python wheel and is not published to npm.",
   "bin": {

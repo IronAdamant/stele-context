@@ -23,7 +23,13 @@ pub fn report(storage_flag: Option<&Path>, human: bool) -> Response {
         }
     };
     let cwd = crate::root::resolved(&cwd);
-    let project_root = detect_project_root(&cwd);
+    // 2.7: in a linked git worktree without an index of its own, lookups
+    // answer from the main checkout's index plus an overlay: report that.
+    let worktree = crate::engine::overlay::auto_worktree(&cwd, storage_flag);
+    let project_root = match &worktree {
+        Some((main, _)) => detect_project_root(main),
+        None => detect_project_root(&cwd),
+    };
     let config = Config::load_at(project_root.as_deref());
     let storage = match resolve_storage_dir(storage_flag, &config, project_root.as_deref()) {
         Ok(path) => path,
@@ -69,6 +75,12 @@ pub fn report(storage_flag: Option<&Path>, human: bool) -> Response {
     } else {
         steps.push("No 2.0 store yet. Index a directory to create the native store.".to_string());
     }
+    if let Some((_, tree)) = &worktree {
+        steps.insert(0, format!(
+            "This is the git worktree {}: lookups here answer from the main checkout's index below plus the files that differ in the worktree, re-checked on every call.",
+            tree.display()
+        ));
+    }
     steps.push(
         "Image, audio, and video chunks are metadata. PDF text is the uncompressed streams."
             .to_string(),
@@ -87,7 +99,7 @@ pub fn report(storage_flag: Option<&Path>, human: bool) -> Response {
         );
         return Response::text(0, &text);
     }
-    let result = Value::object(vec![
+    let mut result = Value::object(vec![
         ("version", Value::string(VERSION)),
         ("implementation", Value::string("rust")),
         (
@@ -130,6 +142,12 @@ pub fn report(storage_flag: Option<&Path>, human: bool) -> Response {
             Value::Array(steps.into_iter().map(Value::string).collect()),
         ),
     ]);
+    if let (Some((_, tree)), Value::Object(pairs)) = (&worktree, &mut result) {
+        pairs.push((
+            "worktree".to_string(),
+            Value::string(tree.display().to_string()),
+        ));
+    }
     Response::success("doctor", result)
 }
 

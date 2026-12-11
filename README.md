@@ -21,7 +21,7 @@ Everything runs offline. Stele does not bundle a model and never calls one; Tier
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/IronAdamant/stele-context/v2.6.1/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/IronAdamant/stele-context/v2.7.0/scripts/install.sh | sh
 ```
 
 On Windows run `scripts/install.ps1`, or download `stele-context-<target>` from the [releases](https://github.com/IronAdamant/stele-context/releases). From source: `cargo build --release` (Rust 1.89+). The binaries are `stele-context` and `stele-context-mcp`.
@@ -125,10 +125,28 @@ While a build runs, every tool that reads the store answers that way at once. A 
 `stele-context ready --json` prints one line and exits 0, run with the project as the working directory and the server's environment:
 
 ```json
-{"tool":"stele","version":"2.6.1","ready":false,"state":"building","summary":"Index job index-4120-1 running: 340/1019 files, started 10 s ago.","fix":"job_status job_id=\"index-4120-1\""}
+{"tool":"stele","version":"2.7.0","ready":false,"state":"building","summary":"Index job index-4120-1 running: 340/1019 files, started 10 s ago.","fix":"job_status job_id=\"index-4120-1\""}
 ```
 
-`state` is `missing`, `empty`, `building`, `stale` (git HEAD moved since the index was built), `ready` or `damaged`. It reads two small files beside the store (`store/summary.json`, `store/job.json`), never the snapshot, so it answers in milliseconds. Without `--json` it prints the state, the summary and the fix as text. The MCP `doctor` gives the same state, summary and fix in a few lines; `doctor full=true` is the whole report.
+`state` is `missing`, `empty`, `building`, `ready` or `damaged` (2.6 also had `stale`; see below). An index behind HEAD is `ready`, and its summary says where it is and that the next lookup refreshes it: `"1019 documents, 23544 symbols, indexed 3 h ago at commit 4885a5da; HEAD is now c52b0047: the next lookup refreshes it."` In a linked git worktree without an index of its own, `ready` and `doctor` report the main checkout's index, which the lookups there use. It reads two small files beside the store (`store/summary.json`, `store/job.json`), never the snapshot, so it answers in milliseconds. Without `--json` it prints the state, the summary and the fix as text. The MCP `doctor` gives the same state, summary and fix in a few lines; `doctor full=true` is the whole report.
+
+## A lookup never answers from an index behind the project (2.7)
+
+Before `find_definition`, `find_references`, `impact_radius`, `coupling`, `search`, `search_text`, `agent_grep`, `query` or `map` answers (MCP and CLI), Stele compares the index with the project: git's HEAD (read from `.git`, git is not run) with the commit the index was built at, and each indexed file's size and mtime with the ones it was indexed with (one listing per folder; no file is opened). When nothing differs the lookup answers at once. When something does, the index is brought up to date first and the reply says so:
+
+```json
+"index_refreshed": "The index was behind HEAD (built at 4885a5da, HEAD is c52b0047); refreshed it in 140 ms (4 files indexed, 1 removed)."
+```
+
+- After a commit, checkout, rebase or branch switch (HEAD moved either way): the folders the index covers, incrementally (files whose size and mtime match are skipped, gone ones dropped, new ones added).
+- After uncommitted edits: the edited and deleted files, and the folders that hold new files of an indexed kind.
+- A refresh that does not finish within the lookup's wait (`STELE_FIRST_INDEX_WAIT_SECONDS`, 10 s) goes on as an index job, and the lookup answers `status: "building"` with `job_id` and `index_behind` (below) instead of answering from the old index.
+- A refresh that fails leaves the answer from the old index with `index_behind` first in the reply: `warning` (what is behind, why, and "do not take a missing result as proof"), `indexed_head`, `indexed_ago`, `head`, `commits_ahead_of_index` (from `git rev-list` when git is there), `files_changed` and `fix`. A "not found" `guidance` starts with the same warning.
+- The MCP server is long-lived; a commit in the middle of a session is seen by the next lookup.
+- In a worktree (`worktree_root`, `STELE_WORKTREE_ROOT`, or a server started in one) the overlay already re-checks every file on every call.
+- Not seen until the next commit or `index`: a new, uncommitted file in a folder that holds no indexed file yet.
+
+The check costs one read of `.git/HEAD` and one folder listing per folder with indexed files: about 6 ms on 1,000 indexed files and 55 ms on 10,000 (Windows 11, release build, measured on generated Rust projects). A `stat` per file instead cost 230 ms and 2.2 to 3.2 s there, because Windows opens each file.
 
 Behind Mem-Harness (`MEM_HARNESS=1`), hints name tools with `MEM_HARNESS_TOOL_PREFIX` (`stele_index`), standalone advice (an `mcp_config` block) is left out, and no hint names a tool the session has switched off.
 

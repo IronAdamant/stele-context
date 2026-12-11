@@ -48,7 +48,7 @@ fn usage(hints: &hints::Hints) -> String {
                 .to_string(),
         );
     }
-    parts.push("The first lookup on an empty index starts building it. Use grep for other text and for files outside the index.".to_string());
+    parts.push("The first lookup on an empty index starts building it; a lookup on an index behind HEAD or the files on disk refreshes it first (index_refreshed). Use grep for other text and for files outside the index.".to_string());
     if hints.offers("find_definition") {
         parts.push("In a git worktree pass worktree_root=<its absolute path> to read tools, or start the server with STELE_WORKTREE_ROOT.".to_string());
     }
@@ -313,9 +313,11 @@ pub fn serve_with(storage: Option<&std::path::Path>) -> Response {
                 // The store is held for one call at a time, so two agents'
                 // servers (and the CLI) can share a project.
                 let reacquired = engine.as_mut().map(Engine::reacquire_store);
-                let default_tree = auto
-                    .as_ref()
-                    .filter(|_| crate::engine::overlay::WORKTREE_TOOLS.contains(&name.as_str()));
+                // `doctor` too (2.7): it reports the index the lookups use.
+                let default_tree = auto.as_ref().filter(|_| {
+                    crate::engine::overlay::WORKTREE_TOOLS.contains(&name.as_str())
+                        || name == "doctor"
+                });
                 if let Some((main, _)) = default_tree {
                     if !base_opened {
                         base_opened = true;
@@ -637,8 +639,8 @@ fn tools_call_in(
     });
     // 2.6 (C2, C5): an empty index builds itself; a path the index does
     // not cover is said so, never answered with "nothing found".
-    let built = match prepare_lookup(engine, &name, &args, tree.is_some(), jobs) {
-        Ok(note) => note,
+    let prepared = match prepare_lookup(engine, &name, &args, tree.is_some(), jobs) {
+        Ok(prepared) => prepared,
         Err(answer) => return answer,
     };
     let called = match tree {
@@ -656,9 +658,7 @@ fn tools_call_in(
     let (text, is_error) = match called {
         Ok(mut value) => {
             attach_hint(&name, &mut value);
-            if let (Some(note), Value::Object(pairs)) = (built, &mut value) {
-                pairs.push(("index_built".to_string(), Value::string(note)));
-            }
+            prepared.annotate(&mut value);
             if name == "doctor" {
                 // The short doctor carries only an AGENTS.md warning; the
                 // full one also the groups line.
@@ -668,6 +668,17 @@ fn tools_call_in(
                         if full || key == "tool_groups_warning" {
                             pairs.push((key, Value::string(line)));
                         }
+                    }
+                    // 2.7: lookups here answer for a worktree, from this
+                    // index plus an overlay of the worktree's files.
+                    if let Some(tree) = default_tree {
+                        pairs.push(("worktree".to_string(), Value::string(tree)));
+                        pairs.push((
+                            "worktree_note".to_string(),
+                            Value::string(
+                                "Lookups answer for this worktree: the index above plus the files that differ in the worktree, re-checked on every call. Its state is the index's.",
+                            ),
+                        ));
                     }
                 }
             }
@@ -690,7 +701,7 @@ fn tools_call_in(
 }
 
 /// Tools that read the index and would answer "nothing" from an empty one.
-const LOOKUPS: &[&str] = &[
+pub(crate) const LOOKUPS: &[&str] = &[
     "find_definition",
     "find_references",
     "impact_radius",
@@ -738,8 +749,18 @@ fn asked_paths(name: &str, args: &Value) -> Vec<String> {
 /// The answer to a call that came while the index is being built: an
 /// error naming the job, never an empty result.
 fn building_answer(tool: &str, job: &str, line: &str, hints: &hints::Hints) -> Value {
-    tool_result(
-        &json::to_string(&Value::object(vec![
+    building_answer_with(tool, job, line, hints, Vec::new())
+}
+
+/// `building_answer` with more fields after `next`.
+fn building_answer_with(
+    tool: &str,
+    job: &str,
+    line: &str,
+    hints: &hints::Hints,
+    extra: Vec<(&str, Value)>,
+) -> Value {
+    let mut pairs = vec![
             (
                 "error",
                 Value::string(format!(
@@ -757,22 +778,58 @@ fn building_answer(tool: &str, job: &str, line: &str, hints: &hints::Hints) -> V
                     hints.name(tool)
                 )),
             ),
-        ])),
-        true,
-    )
+    ];
+    pairs.extend(extra);
+    tool_result(&json::to_string(&Value::object(pairs)), true)
 }
 
-/// Before a lookup runs: `Ok(Some(note))` when the index was built for it
-/// just now, `Ok(None)` to run as is, `Err(answer)` to answer instead.
+/// What `prepare_lookup` adds to the reply.
+#[derive(Default)]
+struct Prepared {
+    /// `index_built`: the index was empty and was built for this lookup.
+    built: Option<String>,
+    /// `index_refreshed` (2.7): it was behind HEAD or the files on disk and
+    /// was brought up to date first.
+    refreshed: Option<String>,
+    /// `index_behind` (2.7): it is behind and could not be refreshed; first
+    /// in the reply.
+    behind: Option<Value>,
+}
+
+impl Prepared {
+    fn built(note: String) -> Prepared {
+        Prepared {
+            built: Some(note),
+            ..Prepared::default()
+        }
+    }
+
+    fn annotate(self, value: &mut Value) {
+        if let Some(behind) = self.behind {
+            crate::engine::fresh::mark_behind(value, behind);
+        }
+        if let Value::Object(pairs) = value {
+            if let Some(note) = self.built {
+                pairs.push(("index_built".to_string(), Value::string(note)));
+            }
+            if let Some(note) = self.refreshed {
+                pairs.push(("index_refreshed".to_string(), Value::string(note)));
+            }
+        }
+    }
+}
+
+/// Before a lookup runs: what to add to the reply (`Prepared`), or
+/// `Err(answer)` to answer instead.
 fn prepare_lookup(
     engine: &mut Engine,
     name: &str,
     args: &Value,
     in_worktree: bool,
     jobs: &mut jobs::Jobs,
-) -> Result<Option<String>, Value> {
+) -> Result<Prepared, Value> {
     if !LOOKUPS.contains(&name) {
-        return Ok(None);
+        return Ok(Prepared::default());
     }
     let project = engine.project_dir();
     let hints = hints::Hints::current(&project);
@@ -785,10 +842,10 @@ fn prepare_lookup(
             .cloned()
             .collect();
         if missing.is_empty() {
-            return Ok(None);
+            return Ok(Prepared::default());
         }
         return match engine.index(&missing, false) {
-            Ok(_) => Ok(Some(format!(
+            Ok(_) => Ok(Prepared::built(format!(
                 "{} not in the index before; indexed now.",
                 missing.join(", ")
             ))),
@@ -799,7 +856,7 @@ fn prepare_lookup(
         };
     }
     if name == "get_context" {
-        return Ok(None);
+        return Ok(Prepared::default());
     }
     if engine.document_count() == 0 {
         let folders = crate::engine::progress::source_folders(&project);
@@ -839,7 +896,7 @@ fn prepare_lookup(
                         true,
                     ));
                 }
-                Ok(Some(format!(
+                Ok(Prepared::built(format!(
                     "The index was empty; built it on first use ({})",
                     string_field(&status, "summary")
                 )))
@@ -854,8 +911,10 @@ fn prepare_lookup(
         };
     }
     if in_worktree {
-        return Ok(None);
+        // The overlay re-checks the worktree's files on every call.
+        return Ok(Prepared::default());
     }
+    let mut prepared = refresh_before_lookup(engine, name, jobs, &hints)?;
     let uncovered: Vec<&String> = asked
         .iter()
         .filter(|path| !engine.covers(path) && project.join(path).exists())
@@ -881,7 +940,67 @@ fn prepare_lookup(
             true,
         ));
     }
-    Ok(None)
+    if prepared.behind.is_some() {
+        prepared.refreshed = None;
+    }
+    Ok(prepared)
+}
+
+/// 2.7: an index behind HEAD or the files on disk is brought up to date
+/// before the lookup answers (`engine::fresh`). The refresh has the first
+/// lookup's wait (`STELE_FIRST_INDEX_WAIT_SECONDS`, 10 s); what it has not
+/// done by then goes on as an index job and the lookup answers "building",
+/// with what the index was built from. A refresh that fails leaves the
+/// answer from the old index, with `index_behind` first.
+fn refresh_before_lookup(
+    engine: &mut Engine,
+    name: &str,
+    jobs: &mut jobs::Jobs,
+    hints: &hints::Hints,
+) -> Result<Prepared, Value> {
+    let drift = engine.drift();
+    if drift.is_current() {
+        return Ok(Prepared::default());
+    }
+    let fix = hints.index_call(&engine.refresh_fix_paths(&drift));
+    match engine.refresh(&drift, Some(jobs.first_wait)) {
+        Ok(done) if done.finished => Ok(Prepared {
+            refreshed: Some(done.note),
+            ..Prepared::default()
+        }),
+        Ok(done) => {
+            let behind = engine.behind_value(
+                &drift,
+                "refreshing it takes longer than this call may wait",
+                &fix,
+            );
+            let id = match jobs.start(engine, &done.paths, false, "", "refresh") {
+                Ok(id) | Err(id) => id,
+            };
+            let line = jobs
+                .running()
+                .map(|(_, line)| line)
+                .unwrap_or_else(|| "starting".to_string());
+            Err(building_answer_with(
+                name,
+                &id,
+                &line,
+                hints,
+                vec![
+                    ("index_behind", behind),
+                    ("refreshed_so_far", Value::string(done.note)),
+                ],
+            ))
+        }
+        Err(message) => Ok(Prepared {
+            behind: Some(engine.behind_value(
+                &drift,
+                &format!("refreshing it failed ({message})"),
+                &fix,
+            )),
+            ..Prepared::default()
+        }),
+    }
 }
 
 /// A call that must not wait for the store while an index job holds it:

@@ -1,0 +1,491 @@
+//! Is the index current? (2.7)
+//!
+//! Before a lookup answers, the MCP server and the CLI compare the index
+//! with the project (`Engine::drift`):
+//!
+//! - git's HEAD, read from the `.git` files (git is not run), with the
+//!   commit the index was last built at (`indexed_head`);
+//! - every indexed file's size and mtime with the ones it was indexed with,
+//!   from one listing of each folder that holds indexed files (no file is
+//!   opened: on Windows a stat per file costs about 0.2 ms, a listing a few
+//!   microseconds per entry); the same listings show new files in those
+//!   folders.
+//!
+//! When nothing differs the lookup answers at once. When something does,
+//! the index is brought up to date first (`Engine::refresh`): after a commit
+//! or checkout, the folders it covers (the incremental index: files whose
+//! size and mtime match are skipped, gone files dropped, new ones added);
+//! after uncommitted edits, the edited files, the deleted ones and the
+//! folders with new files. The reply says so in `index_refreshed`. A refresh
+//! that does not finish within the lookup's wait goes on as an index job
+//! (MCP) and the lookup answers "building"; a refresh that fails leaves the
+//! answer from the old index with `index_behind` first in the reply: what
+//! the index was built from, where HEAD is, and the call that fixes it.
+//!
+//! Not seen until the next commit or `index`: a new uncommitted file in a
+//! folder that holds no indexed file yet.
+
+use super::progress::Progress;
+use super::{gitindex, mtime_ns, Engine};
+use crate::json::Value;
+use crate::readiness::{ago, short};
+use crate::store::Document;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// What a refresh did.
+pub(crate) struct Refreshed {
+    /// The line for the reply's `index_refreshed`.
+    pub note: String,
+    /// What it indexed (to finish it as a job when it ran out of time).
+    pub paths: Vec<String>,
+    /// False when the time budget ran out first.
+    pub finished: bool,
+}
+
+/// How the index differs from the project.
+#[derive(Debug, Default)]
+pub(crate) struct Drift {
+    /// The commit the index was built at (empty: not recorded).
+    pub indexed_head: String,
+    /// git's HEAD now (None: not a git checkout, or unreadable).
+    pub head: Option<String>,
+    /// Indexed files whose size or mtime differ from the index.
+    pub changed: Vec<String>,
+    /// Indexed files no longer on disk.
+    pub gone: Vec<String>,
+    /// Files of an indexed kind, new in a folder that holds indexed files.
+    pub added: Vec<String>,
+}
+
+impl Drift {
+    /// HEAD is not the commit the index was built at, either way, or the
+    /// index never recorded one in a git checkout.
+    pub(crate) fn head_moved(&self) -> bool {
+        self.head
+            .as_deref()
+            .is_some_and(|head| head != self.indexed_head)
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        !self.head_moved() && self.files() == 0
+    }
+
+    /// "at commit 4885a5da; HEAD is now c52b0047" / "3 files changed on
+    /// disk since the index" / both.
+    pub(crate) fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if self.head_moved() {
+            let head = self.head.as_deref().unwrap_or_default();
+            parts.push(if self.indexed_head.is_empty() {
+                format!("the index records no commit; HEAD is {}", short(head))
+            } else {
+                format!(
+                    "the index was built at commit {}; HEAD is now {}",
+                    short(&self.indexed_head),
+                    short(head)
+                )
+            });
+        }
+        let files = self.files();
+        if files > 0 {
+            parts.push(format!(
+                "{files} file{} changed, deleted or added on disk since",
+                if files == 1 { "" } else { "s" }
+            ));
+        }
+        parts.join("; ")
+    }
+
+    /// Files changed, gone or added.
+    pub(crate) fn files(&self) -> usize {
+        self.changed.len() + self.gone.len() + self.added.len()
+    }
+}
+
+impl Engine {
+    /// Compare the index with HEAD and with the files on disk (see the
+    /// module notes). An overlay re-checks its worktree on every call and
+    /// an empty index is built by the first lookup, so both are current.
+    pub(crate) fn drift(&self) -> Drift {
+        let mut drift = Drift {
+            indexed_head: self.store.state.indexed_head.clone(),
+            ..Drift::default()
+        };
+        if self.overlay || self.store.state.documents.is_empty() {
+            return drift;
+        }
+        drift.head = gitindex::head_commit(&self.project_dir());
+        // The indexed files of each folder, by file name.
+        let mut folders: HashMap<PathBuf, HashMap<OsString, &Document>> = HashMap::new();
+        for doc in &self.store.state.documents {
+            let abs = self.cwd.join(&doc.path);
+            let (Some(dir), Some(name)) = (abs.parent(), abs.file_name()) else {
+                continue;
+            };
+            folders
+                .entry(dir.to_path_buf())
+                .or_default()
+                .insert(name.to_os_string(), doc);
+        }
+        let skipped = self.not_indexed.borrow();
+        for (dir, mut docs) in folders {
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let Ok(kind) = entry.file_type() else {
+                        continue;
+                    };
+                    let Some(doc) = docs.remove(&name) else {
+                        if kind.is_file() && new_candidate(&name) {
+                            let abs = dir.join(&name);
+                            let rel = self.key_of(&abs);
+                            if !skipped.contains(&rel) {
+                                drift.added.push(rel);
+                            }
+                        }
+                        continue;
+                    };
+                    // A listing gives a link's own stamp; the index has
+                    // the target's.
+                    let meta = if kind.is_symlink() {
+                        fs::metadata(dir.join(&name))
+                    } else {
+                        entry.metadata()
+                    };
+                    match meta {
+                        Ok(meta) if meta.len() == doc.size && mtime_ns(&meta) == doc.mtime_ns => {}
+                        Ok(_) => drift.changed.push(doc.path.clone()),
+                        Err(_) => drift.gone.push(doc.path.clone()),
+                    }
+                }
+            }
+            // Not listed (or the folder is gone).
+            drift
+                .gone
+                .extend(docs.into_values().map(|doc| doc.path.clone()));
+        }
+        drift
+    }
+
+    /// The document path `collect` gives the file at `abs`.
+    fn key_of(&self, abs: &Path) -> String {
+        if self.rooted {
+            super::rel_of(&self.cwd, abs)
+        } else {
+            super::absolute_text(&self.cwd, &abs.to_string_lossy())
+        }
+    }
+
+    /// The paths a refresh indexes: after HEAD moved, the folders (and
+    /// top-level files) the index covers; else the changed files and the
+    /// folders with new files (walked with the index's ignore rules).
+    pub(crate) fn refresh_paths(&self, drift: &Drift) -> Vec<String> {
+        if drift.head_moved() {
+            let roots = self.indexed_roots();
+            if !roots.is_empty() {
+                return roots;
+            }
+        }
+        let mut paths = drift.changed.clone();
+        for added in &drift.added {
+            let folder = match Path::new(added).parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => {
+                    parent.to_string_lossy().into_owned()
+                }
+                _ => continue,
+            };
+            if !paths.contains(&folder) {
+                paths.push(folder);
+            }
+        }
+        paths
+    }
+
+    /// Bring the index up to date with `drift`, within `budget` when one is
+    /// given. `Ok` holds the note for the reply (`index_refreshed`) and
+    /// whether the refresh finished; one that ran out of time has saved
+    /// what it indexed, and the next index of the same paths skips it.
+    pub(crate) fn refresh(
+        &mut self,
+        drift: &Drift,
+        budget: Option<Duration>,
+    ) -> Result<Refreshed, String> {
+        let started = Instant::now();
+        let paths = self.refresh_paths(drift);
+        let mut indexed = 0usize;
+        let before: HashSet<String> = self
+            .store
+            .state
+            .documents
+            .iter()
+            .map(|doc| doc.path.clone())
+            .collect();
+        if !paths.is_empty() {
+            let earlier = self.progress.take();
+            if let Some(budget) = budget {
+                self.attach_progress(std::sync::Arc::new(Progress::new(
+                    "refresh", &paths, budget, None,
+                )));
+            }
+            let result = self.index(&paths, false);
+            self.progress = earlier;
+            let result = result?;
+            indexed = count(&result, "indexed");
+            if crate::store::field_of(&result, "stopped").is_some() {
+                return Ok(Refreshed {
+                    note: format!(
+                        "{}; indexed {indexed} changed files in {} ms, more remain.",
+                        drift.describe(),
+                        started.elapsed().as_millis()
+                    ),
+                    paths,
+                    finished: false,
+                });
+            }
+        }
+        // Gone files the index call did not drop (a gone top-level file, a
+        // folder deleted whole, or no HEAD move).
+        let gone: Vec<String> = self
+            .store
+            .state
+            .documents
+            .iter()
+            .filter(|doc| !self.cwd.join(&doc.path).exists())
+            .map(|doc| doc.path.clone())
+            .collect();
+        if !gone.is_empty() {
+            for path in &gone {
+                self.drop_path(path);
+            }
+            self.rebuild_bm25();
+            self.store.save(
+                "refresh",
+                &Value::object(vec![("removed", Value::Int(gone.len() as i64))]),
+            )?;
+        }
+        // New files the walk left out (ignored) are not offered again.
+        {
+            let have: HashSet<&str> = self
+                .store
+                .state
+                .documents
+                .iter()
+                .map(|doc| doc.path.as_str())
+                .collect();
+            let mut skipped = self.not_indexed.borrow_mut();
+            for path in &drift.added {
+                if !have.contains(path.as_str()) {
+                    skipped.insert(path.clone());
+                }
+            }
+        }
+        let removed = before.len()
+            - self
+                .store
+                .state
+                .documents
+                .iter()
+                .filter(|doc| before.contains(&doc.path))
+                .count();
+        let ms = started.elapsed().as_millis();
+        let what = if drift.head_moved() {
+            if drift.indexed_head.is_empty() {
+                "The index recorded no commit".to_string()
+            } else {
+                format!(
+                    "The index was behind HEAD (built at {}, HEAD is {})",
+                    short(&drift.indexed_head),
+                    short(drift.head.as_deref().unwrap_or_default())
+                )
+            }
+        } else {
+            let files = drift.files();
+            format!(
+                "{files} file{} changed, deleted or added on disk since the index",
+                if files == 1 { "" } else { "s" }
+            )
+        };
+        Ok(Refreshed {
+            note: format!(
+                "{what}; refreshed it in {ms} ms ({indexed} file{} indexed, {removed} removed).",
+                if indexed == 1 { "" } else { "s" }
+            ),
+            paths,
+            finished: true,
+        })
+    }
+
+    /// The index's facts for a reply that answers from an index behind the
+    /// project: what it was built from, where HEAD is, and the fix.
+    pub(crate) fn behind_value(&self, drift: &Drift, why: &str, fix: &str) -> Value {
+        let summary = self.store.state.summary();
+        let indexed_at = match crate::store::field_of(&summary, "indexed_at") {
+            Some(Value::Float(at)) => Some(*at),
+            _ => None,
+        };
+        let mut pairs = vec![(
+            "warning",
+            Value::string(format!(
+                "This answer comes from an index that is behind the project ({}): {why}. Do not take a missing result as proof; run {fix}, then ask again.",
+                drift.describe()
+            )),
+        )];
+        pairs.push((
+            "indexed_head",
+            if drift.indexed_head.is_empty() {
+                Value::Null
+            } else {
+                Value::string(short(&drift.indexed_head))
+            },
+        ));
+        pairs.push((
+            "indexed_ago",
+            indexed_at
+                .map(|at| Value::string(ago(super::now_f64() - at)))
+                .unwrap_or(Value::Null),
+        ));
+        pairs.push((
+            "head",
+            drift
+                .head
+                .as_deref()
+                .map(|head| Value::string(short(head)))
+                .unwrap_or(Value::Null),
+        ));
+        if drift.head_moved() && !drift.indexed_head.is_empty() {
+            if let Some((back, ahead)) = commits_between(
+                &self.project_dir(),
+                &drift.indexed_head,
+                drift.head.as_deref().unwrap_or_default(),
+            ) {
+                pairs.push(("commits_ahead_of_index", Value::Int(ahead as i64)));
+                if back > 0 {
+                    pairs.push(("commits_only_in_index", Value::Int(back as i64)));
+                }
+            }
+        }
+        pairs.push(("files_changed", Value::Int(drift.files() as i64)));
+        pairs.push(("fix", Value::string(fix)));
+        Value::object(pairs)
+    }
+}
+
+/// What a refresh before a lookup adds to the reply.
+pub(crate) enum Before {
+    /// `index_refreshed`: the note.
+    Refreshed(String),
+    /// `index_behind`: the refresh failed; the answer is from the old index.
+    Behind(Value),
+}
+
+impl Before {
+    pub(crate) fn apply(self, value: &mut Value) {
+        match self {
+            Before::Refreshed(note) => {
+                if let Value::Object(pairs) = value {
+                    pairs.push(("index_refreshed".to_string(), Value::string(note)));
+                }
+            }
+            Before::Behind(behind) => mark_behind(value, behind),
+        }
+    }
+}
+
+impl Engine {
+    /// The fix an answer from an index behind names: an index of the
+    /// folders it covers (incremental, so it also catches what the stat
+    /// pass cannot see).
+    pub(crate) fn refresh_fix_paths(&self, drift: &Drift) -> Vec<String> {
+        let roots = self.indexed_roots();
+        if roots.is_empty() {
+            self.refresh_paths(drift)
+        } else {
+            roots
+        }
+    }
+
+    /// The CLI and HTTP form: refresh with no time limit before a lookup.
+    /// None when the index is current. `fix` renders the index call.
+    pub(crate) fn refresh_before(&mut self, fix: impl Fn(&[String]) -> String) -> Option<Before> {
+        let drift = self.drift();
+        if drift.is_current() {
+            return None;
+        }
+        Some(match self.refresh(&drift, None) {
+            Ok(done) => Before::Refreshed(done.note),
+            Err(message) => {
+                let fix = fix(&self.refresh_fix_paths(&drift));
+                Before::Behind(self.behind_value(
+                    &drift,
+                    &format!("refreshing it failed ({message})"),
+                    &fix,
+                ))
+            }
+        })
+    }
+}
+
+/// Put `index_behind` first in a reply that answers from an index behind
+/// the project, and start its `guidance` (a "not found") with the same
+/// fact, so neither reads as "this does not exist".
+pub(crate) fn mark_behind(value: &mut Value, behind: Value) {
+    let Value::Object(pairs) = value else {
+        return;
+    };
+    let warning = crate::store::string_field(&behind, "warning");
+    for (key, slot) in pairs.iter_mut() {
+        if key == "guidance" {
+            if let Value::String(text) = slot {
+                *text = format!("{warning} {text}");
+            }
+        }
+    }
+    pairs.insert(0, ("index_behind".to_string(), behind));
+}
+
+/// A file name the index would take: a supported extension, not hidden.
+fn new_candidate(name: &OsString) -> bool {
+    let name = name.to_string_lossy();
+    if name.starts_with('.') {
+        return false;
+    }
+    let ext = crate::chunk::extension_of(&name);
+    crate::walk::is_supported_extension(&ext.to_ascii_lowercase())
+}
+
+fn count(result: &Value, key: &str) -> usize {
+    match crate::store::field_of(result, key) {
+        Some(Value::Array(rows)) => rows.len(),
+        _ => 0,
+    }
+}
+
+/// (commits only in `from`, commits only in `to`), from `git rev-list
+/// --left-right --count`. Run only for an answer that could not be
+/// refreshed; None without git.
+fn commits_between(root: &Path, from: &str, to: &str) -> Option<(usize, usize)> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-list", "--left-right", "--count"])
+        .arg(format!("{from}...{to}"))
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut parts = text.split_whitespace();
+    let back = parts.next()?.parse().ok()?;
+    let ahead = parts.next()?.parse().ok()?;
+    Some((back, ahead))
+}
+
+#[cfg(test)]
+mod tests;

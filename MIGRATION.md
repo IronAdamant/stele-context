@@ -13,7 +13,7 @@ Open questions for the owner are at the end, under [Flagged for the owner](#flag
 
 | Item | 2.x |
 | --- | --- |
-| Install | GitHub Release binaries. `scripts/install.sh` (Linux, macOS) and `scripts/install.ps1` (Windows) download `stele-context` for `STELE_VERSION` (default `2.6.1`). Or `cargo build --release`. |
+| Install | GitHub Release binaries. `scripts/install.sh` (Linux, macOS) and `scripts/install.ps1` (Windows) download `stele-context` for `STELE_VERSION` (default `2.7.0`). Or `cargo build --release`. |
 | PyPI | `pip install stele-context` still gets the frozen 1.5.x package, which is unsupported. There is no 2.x wheel. A `v2.*` tag runs `.github/workflows/release-rust.yml` and does not upload to PyPI. |
 | 1.5.3 | The 1.5.3 wheel prints, on stderr, `2.0.0 is the Rust release: https://github.com/IronAdamant/stele-context/releases/tag/v2.0.0` and then runs the Python commands. It names 2.0.0, not the newest 2.x. |
 | Platforms | Release assets for `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, each with `stele-context` and `stele-context-mcp`. `install.sh` exits with `unsupported platform` elsewhere. |
@@ -91,6 +91,7 @@ These match 1.5.2. Chunks, symbols and media are checked against the recorded go
 | `doctor` (2.6) | Short by default (`state`, `summary`, `fix`, age, four questions); `full=true` is the report. In the report `seconds_since_last_index` appears once and is `null` for an index never built; advice and next steps name only the session's tools (with `MEM_HARNESS_TOOL_PREFIX`); under `MEM_HARNESS=1` there is no `mcp_config` or `recommended_mcp_mode` | One long report; the key twice, `0.0` when never built |
 | Hints (2.6) | Every hint names only the tools the session offers and names them as the agent sees them | Fixed text |
 | `map path` (2.6) | `map` with `path` (one file) returns that file's definitions with `start`/`end` lines | No such argument |
+| Freshness (2.7) | Every lookup (MCP and CLI, outside a worktree overlay) re-indexes what changed since the index (HEAD moved either way, files edited, deleted or added in an indexed folder) before it answers, and adds `index_refreshed`. A refresh past the lookup's 10 s wait answers `status: "building"` with `index_behind`; a failed refresh answers with `index_behind` first. `ready` and `doctor` call an index behind HEAD `ready` (2.6: `stale`). In a worktree without its own index, `ready`, `doctor` and CLI read commands use the main index plus the overlay | Answers from the index as it was |
 | `job_status`, `ready` (2.6) | New: MCP `job_status`; CLI `stele-context ready [--json]` | None |
 | `tools/list` annotations (2.6) | Read-only tools carry `"annotations": {"readOnlyHint": true}` | None |
 | `search` and `query` ranking (2.4) | MCP and HTTP: the chunks that define a name the query spells out come first (`source: "definition"`, `defines` lists the names; at most 3, the one defining most names on top, a type or trait before a function), and rows leave out `edges`. `definitions_first=false` and `include_edges=true` give the 1.5.2 ranking and rows. The CLI and the engine keep 1.5.2's. | BM25 order; a definition missing from the ranking was added at 0.85 of the last score, so `top_k` usually cut it; every row carried its edge block |

@@ -1,6 +1,6 @@
 # Stele Context - Complete Project Documentation
 
-**Last updated:** 2026-11-29. **Release:** Rust crate 2.6.1.
+**Last updated:** 2026-12-11. **Release:** Rust crate 2.7.0.
 
 The product is the std-only Rust binary. The 1.x Python package still on PyPI is frozen, unsupported and not part of this repository.
 
@@ -25,7 +25,7 @@ The product is the std-only Rust binary. The 1.x Python package still on PyPI is
 
 | Path | Purpose |
 |------|---------|
-| `Cargo.toml`, `Cargo.lock` | Crate `stele-context` 2.6.1. No dependencies |
+| `Cargo.toml`, `Cargo.lock` | Crate `stele-context` 2.7.0. No dependencies |
 | `src/` | Library, `stele-context`, `stele-context-mcp` |
 | `src/bin/stele-bench/` | B1 floor and D13 gate. Not shipped in the GitHub Release |
 | `src/engine/` | Index, detect, search, query, locks |

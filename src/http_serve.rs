@@ -201,7 +201,21 @@ fn call(engine: &std::sync::Mutex<Engine>, body: &str) -> (u16, Value) {
                     value.map(|value| crate::engine::overlay::annotate(value, &ran))
                 })
         }
-        None => mcp::dispatch(&mut engine, &tool, &params),
+        None => {
+            // 2.7: a lookup first refreshes an index behind the project.
+            let before = if mcp::LOOKUPS.contains(&tool.as_str()) {
+                let hints = mcp::hints::Hints::current(&engine.project_dir());
+                engine.refresh_before(|paths| hints.index_call(paths))
+            } else {
+                None
+            };
+            mcp::dispatch(&mut engine, &tool, &params).map(|mut value| {
+                if let Some(before) = before {
+                    before.apply(&mut value);
+                }
+                value
+            })
+        }
     };
     engine.release_store();
     match outcome {

@@ -124,6 +124,19 @@ For each file:
 
 The mtime+size fast path means most unchanged files are detected without even opening them.
 
+### Before a lookup (2.7)
+
+```
+1. Read .git/HEAD (and the ref it names): differs from the store's indexed_head?
+   -> index the folders the index covers (incremental: steps above)
+2. List each folder that holds indexed files once:
+   size or mtime differs -> re-index that file; missing -> drop it;
+   a new file of an indexed kind -> index its folder (ignore rules apply)
+3. Answer. The reply says what was refreshed (index_refreshed).
+```
+
+`src/engine/fresh.rs`. Step 2 lists folders instead of a stat per file because on Windows `fs::metadata` opens the file (about 0.2 ms each with Defender on, 2.2 to 3.2 s on 10,000 files) while a listing carries size and mtime for free (55 ms on 10,000). A refresh has the first lookup's wait (10 s); past it, the rest runs as an index job and the lookup answers "building". The commit is recorded only by an index run that covers every top-level folder the index holds.
+
 ## Storage Layout
 
 ```
@@ -231,6 +244,7 @@ The entries below document *why* particular design choices were made. Consult be
 ### Search ranking
 
 - **Hybrid search (secondary to symbols + exact search)**: `search` is for exploration, not primary verification — statistical vectors can mis-rank domain queries; `agent_grep` / `search_text` are preferred for exact/code audit workflows. HNSW finds 3x candidates; BM25 also runs `BM25Index.search()` for independent top-`2*top_k` keyword candidates, unioned with HNSW. Ranking uses pure BM25 when HNSW/BM25 top sets disagree past a threshold, when HNSW's top hit is not in BM25's top five, when raw HNSW cosines are nearly flat (clustered ~0.69-style scores), or when **max raw HNSW cosine** is below **~0.70** (weak semantic match). `alpha * cosine + (1-alpha) * bm25`. Default `search_alpha` is **0.42** (RecipeLab-tuned: slightly keyword-heavy). Auto-tuned alpha lowers further for natural-language and code-like queries. Proximity re-ranking uses identifier tokens plus words ≥4 chars so prose feature queries get co-occurrence boosts. Min-max normalized within the candidate set; BM25-only candidates get HNSW norm 0. Tier 2 agent signatures get `TIER2_BOOST = 1.3`. `has_agent_signatures(chunk_ids)` on StorageBackend provides the batch lookup. Optional **`path_prefix`** on `search()` / `get_map()` filters by project-relative path prefix (multi-tree indexes).
+- **Freshness before every lookup (2.7)**: `Engine::drift` (HEAD against `indexed_head`, a listing per folder against document size and mtime) and `Engine::refresh` run before each MCP or CLI lookup outside a worktree overlay. Chosen over a hook that re-indexes after commits: the harness may not run hooks, and a long-lived MCP server must see a commit made mid-session. Chosen over marking answers stale only: a weaker model reads "count: 0" as "does not exist" whatever the label says. `ready` calls an index behind HEAD `ready` (Wikifier 5.8.0 does the same for its map).
 - **Symbol query diagnostics**: `find_references` / `find_definition` include `symbol_index` (empty vs ready, counts) and `guidance` when there are no hits, so agents can tell an unpopulated graph from a missing symbol.
 - **`search(..., search_mode=)`**: `keyword` (default) = BM25-only, deterministic keyword ranking; `hybrid` = HNSW+BM25 (opt-in — only useful when Tier-2 agent-supplied summaries are populated, otherwise statistical vectors mis-rank). CLI: `--search-mode hybrid`.
 - **`index_health`**: `map` and `stats` use `index_health.compute_index_health_snapshot()` — `documents`, `chunks`, `symbol_rows`, `symbols_ready`, `storage_dir`, `latest_indexed_at`, `seconds_since_last_index`, `symbol_graph_status`, `chunk_store_status`, **`alerts`** (actionable strings: empty index, symbols missing with chunks present, index older than ~7 days). `map`/`stats` also include **`project_root`** (resolved path or `null`).
