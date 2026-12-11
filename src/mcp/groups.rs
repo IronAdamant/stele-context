@@ -535,10 +535,19 @@ impl Surface {
         disable: Option<&str>,
     ) -> Result<Surface, String> {
         let (env_tools, env_disable) = env_lists(tools, disable)?;
+        let file = {
+            let a = project.join("AGENTS.md");
+            if a.is_file() {
+                a
+            } else {
+                let g = project.join("GEMINI.md");
+                if g.is_file() { g } else { a }
+            }
+        };
         let mut surface = Surface {
             env_tools,
             env_disable,
-            file: project.join("AGENTS.md"),
+            file,
             stamp: None,
             selection: NOTHING,
             warnings: Vec::new(),
