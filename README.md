@@ -146,7 +146,7 @@ Before `find_definition`, `find_references`, `impact_radius`, `coupling`, `searc
 - In a worktree (`worktree_root`, `STELE_WORKTREE_ROOT`, or a server started in one) the overlay already re-checks every file on every call.
 - Not seen until the next commit or `index`: a new, uncommitted file in a folder that holds no indexed file yet.
 
-The check costs one read of `.git/HEAD` and one folder listing per folder with indexed files: about 6 ms on 1,000 indexed files and 55 ms on 10,000 (Windows 11, release build, measured on generated Rust projects). A `stat` per file instead cost 230 ms and 2.2 to 3.2 s there, because Windows opens each file.
+The check costs one read of `.git/HEAD` and one folder listing per folder with indexed files: about 6 ms on 1,000 indexed files and 55 ms on 10,000 (Windows 11, release build, measured on generated Rust projects). A `stat` per file instead cost 230 ms and 2.2 to 3.2 s there, because Windows opens each file. A CLI lookup does the check on a second thread while it loads the store, so on a current index it is no slower than 2.6.1's; an MCP lookup, whose store is already loaded, pays it before each answer (about 2.6 ms per 1,000 indexed files on Windows; see the 2.7.0 changelog).
 
 Behind Mem-Harness (`MEM_HARNESS=1`), hints name tools with `MEM_HARNESS_TOOL_PREFIX` (`stele_index`), standalone advice (an `mcp_config` block) is left out, and no hint names a tool the session has switched off.
 
