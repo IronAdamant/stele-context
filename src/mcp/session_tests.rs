@@ -457,3 +457,163 @@ fn map_with_a_path_is_the_file_outline() {
     assert_eq!(crate::store::int_field(&outline, "lines"), 20);
     assert!(engine.outline("src/none.rs").is_err());
 }
+
+/// 2.7 (S1): a project with a `.git` whose HEAD names a commit (git is not
+/// run); `commit` moves the branch.
+fn with_git(project: &Project) {
+    fs_write(&project.root.join(".git/HEAD"), "ref: refs/heads/main\n");
+    fs_write(
+        &project.root.join(".git/refs/heads/main"),
+        &format!("{}\n", "a".repeat(40)),
+    );
+}
+
+fn commit(project: &Project, digit: char) {
+    fs_write(
+        &project.root.join(".git/refs/heads/main"),
+        &format!("{}\n", digit.to_string().repeat(40)),
+    );
+}
+
+fn find(engine: &mut Engine, jobs: &mut jobs::Jobs, name: &str) -> (Value, bool) {
+    run(
+        engine,
+        jobs,
+        "find_definition",
+        Value::object(vec![("symbol", Value::string(name))]),
+    )
+}
+
+/// S1: the server is long-lived; a commit made in the middle of a session
+/// is seen by the next lookup, which refreshes the index and says so. A
+/// lookup on a current index adds nothing.
+#[test]
+fn a_commit_mid_session_is_refreshed_by_the_next_lookup() {
+    let project = Project::new("mid-commit", 0);
+    with_git(&project);
+    let mut engine = project.engine();
+    engine.index(&["src".to_string()], false).unwrap();
+    let mut jobs = jobs::Jobs::new();
+    let (before, _) = find(&mut engine, &mut jobs, "gamma");
+    assert_eq!(crate::store::int_field(&before, "count"), 0);
+    assert!(field(&before, "index_refreshed").is_none());
+    fs_write(&project.root.join("src/c.rs"), "pub fn gamma() {}\n");
+    commit(&project, 'b');
+    let (after, error) = find(&mut engine, &mut jobs, "gamma");
+    assert!(!error, "{}", json::to_string(&after));
+    assert_eq!(
+        crate::store::int_field(&after, "count"),
+        1,
+        "{}",
+        json::to_string(&after)
+    );
+    let note = string_field(&after, "index_refreshed");
+    assert!(
+        note.starts_with(
+            "The index was behind HEAD (built at aaaaaaaa, HEAD is bbbbbbbb); refreshed it in "
+        ),
+        "{note}"
+    );
+    // Current again: the next lookup adds nothing.
+    let (again, _) = find(&mut engine, &mut jobs, "gamma");
+    assert!(field(&again, "index_refreshed").is_none());
+    // doctor no longer calls a moved HEAD stale (it was refreshed anyway).
+    let (doctor, _) = run(&mut engine, &mut jobs, "doctor", Value::object(vec![]));
+    assert_eq!(string_field(&doctor, "state"), "ready");
+}
+
+/// S1: an edit that is not committed is re-indexed before the answer, and a
+/// new file in an indexed folder is found.
+#[test]
+fn uncommitted_edits_and_new_files_are_refreshed() {
+    let project = Project::new("edits", 0);
+    with_git(&project);
+    let mut engine = project.engine();
+    engine.index(&["src".to_string()], false).unwrap();
+    let mut jobs = jobs::Jobs::new();
+    fs_write(
+        &project.root.join("src/a.rs"),
+        "pub fn alpha() -> u32 {\n    beta()\n}\n\npub fn beta() -> u32 {\n    1\n}\n\npub fn edited_in() {}\n",
+    );
+    fs_write(&project.root.join("src/new.rs"), "pub fn brand_new() {}\n");
+    let (value, error) = find(&mut engine, &mut jobs, "edited_in");
+    assert!(!error);
+    assert_eq!(
+        crate::store::int_field(&value, "count"),
+        1,
+        "{}",
+        json::to_string(&value)
+    );
+    assert!(
+        string_field(&value, "index_refreshed")
+            .starts_with("2 files changed, deleted or added on disk since"),
+        "{}",
+        json::to_string(&value)
+    );
+    let (fresh, _) = find(&mut engine, &mut jobs, "brand_new");
+    assert_eq!(
+        crate::store::int_field(&fresh, "count"),
+        1,
+        "{}",
+        json::to_string(&fresh)
+    );
+}
+
+/// S1: a refresh that does not finish within the lookup's wait goes on as
+/// an index job; the lookup answers "building" with what the index was
+/// built from and where HEAD is, never a stale "not found".
+#[test]
+fn a_refresh_longer_than_the_wait_answers_building_with_the_facts() {
+    let project = Project::new("slow-refresh", 0);
+    with_git(&project);
+    let mut engine = project.engine();
+    engine.index(&["src".to_string()], false).unwrap();
+    let mut jobs = jobs::Jobs::new();
+    jobs.first_wait = std::time::Duration::ZERO;
+    fs_write(&project.root.join("src/c.rs"), "pub fn gamma() {}\n");
+    commit(&project, 'c');
+    let (value, error) = find(&mut engine, &mut jobs, "gamma");
+    assert!(error, "{}", json::to_string(&value));
+    assert_eq!(string_field(&value, "status"), "building");
+    let behind = field(&value, "index_behind")
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_eq!(string_field(&behind, "indexed_head"), "aaaaaaaa");
+    assert_eq!(string_field(&behind, "head"), "cccccccc");
+    assert_eq!(string_field(&behind, "fix"), "index paths=[\"src\"]");
+    let id = string_field(&value, "job_id");
+    engine.release_store();
+    jobs.wait(&id, std::time::Duration::from_secs(60), |_| {});
+    engine.reacquire_store().unwrap();
+    let (answer, error) = find(&mut engine, &mut jobs, "gamma");
+    assert!(!error, "{}", json::to_string(&answer));
+    assert_eq!(
+        crate::store::int_field(&answer, "count"),
+        1,
+        "{}",
+        json::to_string(&answer)
+    );
+    jobs.shutdown();
+}
+
+/// S3: in a worktree, `doctor` reports the main index the lookups use and
+/// says that the worktree's files are overlaid.
+#[test]
+fn doctor_in_a_worktree_reports_the_main_index() {
+    let project = Project::new("doctor-tree", 0);
+    let mut engine = project.engine();
+    engine.index(&["src".to_string()], false).unwrap();
+    let mut jobs = jobs::Jobs::new();
+    let mut overlays = crate::engine::overlay::Overlays::new();
+    let tree = project.root.join("elsewhere").display().to_string();
+    let (value, _) = reply(&tools_call_in(
+        Some(&mut engine),
+        &call("doctor", Value::object(vec![])),
+        &mut overlays,
+        Some(&tree),
+        &mut jobs,
+    ));
+    assert_eq!(string_field(&value, "state"), "ready");
+    assert_eq!(string_field(&value, "worktree"), tree);
+    assert!(string_field(&value, "worktree_note").starts_with("Lookups answer for this worktree"));
+}

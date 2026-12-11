@@ -263,6 +263,18 @@ pub struct Store {
 
 impl Store {
     pub fn open(storage: &Path) -> Result<Store, String> {
+        Self::open_beside(storage, |_| None::<()>).map(|(store, _)| store)
+    }
+
+    /// `open`, with `beside` run on its own thread over the snapshot's
+    /// text while this one parses it (2.7: a CLI lookup checks the files
+    /// against the index's documents meanwhile; see `engine::fresh`).
+    /// `None` from it, or a thread that could not start or panicked,
+    /// gives `None`; the caller then does the work itself.
+    pub fn open_beside<T: Send>(
+        storage: &Path,
+        beside: impl FnOnce(&str) -> Option<T> + Send,
+    ) -> Result<(Store, Option<T>), String> {
         let dir = storage.join("store");
         fs::create_dir_all(&dir).map_err(|err| format!("create store: {err}"))?;
         let lock_path = dir.join("lock");
@@ -274,16 +286,27 @@ impl Store {
             .map_err(|err| format!("open lock: {err}"))?;
         lock.lock().map_err(|err| format!("lock store: {err}"))?;
         let stamp = snapshot_stamp(&dir);
-        let state = load_snapshot(&dir.join("snapshot.json")).unwrap_or_default();
-        Ok(Store {
-            dir,
-            state,
-            lock,
-            locked: true,
-            stamp,
-            generation: 0,
-            ephemeral: false,
-        })
+        let (state, seen) = match fs::read_to_string(dir.join("snapshot.json")) {
+            Ok(text) => std::thread::scope(|scope| {
+                let side = std::thread::Builder::new().spawn_scoped(scope, || beside(&text));
+                let state = parse_snapshot(&text).unwrap_or_default();
+                let seen = side.ok().and_then(|side| side.join().ok().flatten());
+                (state, seen)
+            }),
+            Err(_) => (State::default(), None),
+        };
+        Ok((
+            Store {
+                dir,
+                state,
+                lock,
+                locked: true,
+                stamp,
+                generation: 0,
+                ephemeral: false,
+            },
+            seen,
+        ))
     }
 
     /// An in-memory store holding `state`, with its directory at
@@ -616,20 +639,28 @@ fn snapshot_stamp(dir: &Path) -> Option<(Option<std::time::SystemTime>, u64)> {
 }
 
 fn load_snapshot(path: &Path) -> Option<State> {
-    let text = fs::read_to_string(path).ok()?;
-    let value = json::parse(&text).ok()?;
-    Some(State::from_json(&value))
+    parse_snapshot(&fs::read_to_string(path).ok()?)
+}
+
+fn parse_snapshot(text: &str) -> Option<State> {
+    let mut value = json::parse(text).ok()?;
+    Some(State::from_json(&mut value))
+}
+
+/// The document rows of a snapshot's text, without parsing the rest.
+pub(crate) fn documents_in(text: &str) -> Option<Vec<Document>> {
+    match json::parse(documents_array(text)?).ok()? {
+        crate::json::Value::Array(mut rows) => {
+            Some(rows.iter_mut().map(Document::from_json).collect())
+        }
+        _ => None,
+    }
 }
 
 fn load_documents_only(path: &Path) -> Option<State> {
     let text = fs::read_to_string(path).ok()?;
-    let slice = documents_array(&text)?;
-    let value = json::parse(slice).ok()?;
-    let crate::json::Value::Array(rows) = value else {
-        return None;
-    };
     let mut state = State::default();
-    state.documents = rows.iter().map(Document::from_json).collect();
+    state.documents = documents_in(&text)?;
     state.memory_hint = text.contains("\"memory:");
     Some(state)
 }
@@ -741,18 +772,22 @@ fn nibble(byte: u8) -> u8 {
 }
 
 impl State {
-    fn from_json(value: &Value) -> State {
+    /// Strings are moved out of `value` (2.7): the parse already holds
+    /// every one, so a load allocates and frees each string once.
+    fn from_json(value: &mut Value) -> State {
         State {
             seq: int_field(value, "seq") as u64,
-            documents: array(value, "documents").map(Document::from_json).collect(),
-            chunks: array(value, "chunks").map(Chunk::from_json).collect(),
-            symbols: array(value, "symbols").map(Symbol::from_json).collect(),
+            documents: array_mut(value, "documents")
+                .map(Document::from_json)
+                .collect(),
+            chunks: array_mut(value, "chunks").map(Chunk::from_json).collect(),
+            symbols: array_mut(value, "symbols").map(Symbol::from_json).collect(),
             annotations: array(value, "annotations")
                 .map(Annotation::from_json)
                 .collect(),
             locks: array(value, "locks").map(Lock::from_json).collect(),
             conflicts: array(value, "conflicts").map(Conflict::from_json).collect(),
-            edges: array(value, "edges").map(Edge::from_json).collect(),
+            edges: array_mut(value, "edges").map(Edge::from_json).collect(),
             sessions: array(value, "sessions").map(Session::from_json).collect(),
             dynamic: array(value, "dynamic").map(Dynamic::from_json).collect(),
             chunk_history: array(value, "chunk_history")
@@ -806,12 +841,12 @@ impl Document {
             ("indexed_at", Value::Float(self.indexed_at)),
         ])
     }
-    fn from_json(value: &Value) -> Document {
+    fn from_json(value: &mut Value) -> Document {
         Document {
-            path: string_field(value, "path"),
+            path: take_string(value, "path"),
             mtime_ns: int_field(value, "mtime_ns"),
             size: int_field(value, "size") as u64,
-            sha256: string_field(value, "sha256"),
+            sha256: take_string(value, "sha256"),
             doc_version: int_field(value, "doc_version") as u64,
             chunk_count: int_field(value, "chunk_count") as u32,
             indexed_at: float_field(value, "indexed_at"),
@@ -861,20 +896,20 @@ impl Chunk {
         }
         Value::object(pairs)
     }
-    fn from_json(value: &Value) -> Chunk {
+    fn from_json(value: &mut Value) -> Chunk {
         Chunk {
-            id: string_field(value, "id"),
-            path: string_field(value, "path"),
+            id: take_string(value, "id"),
+            path: take_string(value, "path"),
             start: int_field(value, "start") as usize,
             end: int_field(value, "end") as usize,
-            content: string_field(value, "content"),
-            sha256: string_field(value, "sha256"),
-            signature: string_field(value, "signature"),
+            content: take_string(value, "content"),
+            sha256: take_string(value, "sha256"),
+            signature: take_string(value, "signature"),
             tokens: int_field(value, "tokens") as usize,
-            modality: string_field(value, "modality"),
-            language: opt_string_field(value, "language"),
-            summary: opt_string_field(value, "summary"),
-            notes: opt_string_field(value, "notes"),
+            modality: take_string(value, "modality"),
+            language: take_opt_string(value, "language"),
+            summary: take_opt_string(value, "summary"),
+            notes: take_opt_string(value, "notes"),
             version: match int_field(value, "version") {
                 0 => 1,
                 number => number as u64,
@@ -924,15 +959,15 @@ impl Symbol {
             ("chunk_index", Value::Int(self.chunk_index as i64)),
         ])
     }
-    fn from_json(value: &Value) -> Symbol {
+    fn from_json(value: &mut Value) -> Symbol {
         Symbol {
-            name: string_field(value, "name"),
-            kind: string_field(value, "kind"),
-            role: string_field(value, "role"),
+            name: take_string(value, "name"),
+            kind: take_string(value, "kind"),
+            role: take_string(value, "role"),
             line: int_field(value, "line") as u32,
-            container: opt_string_field(value, "container"),
-            chunk_id: string_field(value, "chunk_id"),
-            path: string_field(value, "path"),
+            container: take_opt_string(value, "container"),
+            chunk_id: take_string(value, "chunk_id"),
+            path: take_string(value, "path"),
             chunk_index: int_field(value, "chunk_index") as usize,
         }
     }
@@ -1030,12 +1065,12 @@ impl Edge {
             ("name", Value::string(&self.name)),
         ])
     }
-    fn from_json(value: &Value) -> Edge {
+    fn from_json(value: &mut Value) -> Edge {
         Edge {
-            source: string_field(value, "source"),
-            target: string_field(value, "target"),
-            kind: string_field(value, "kind"),
-            name: string_field(value, "name"),
+            source: take_string(value, "source"),
+            target: take_string(value, "target"),
+            kind: take_string(value, "kind"),
+            name: take_string(value, "name"),
         }
     }
 }
@@ -1215,6 +1250,41 @@ fn array<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
     items.into_iter().flatten()
 }
 
+fn array_mut<'a>(value: &'a mut Value, key: &str) -> impl Iterator<Item = &'a mut Value> {
+    let items = match field_mut(value, key) {
+        Some(Value::Array(items)) => Some(items),
+        _ => None,
+    };
+    items.into_iter().flatten()
+}
+
+/// `string_field`, moving the string out of `value` (a load drops the
+/// parsed value next).
+fn take_string(value: &mut Value, key: &str) -> String {
+    match field_mut(value, key) {
+        Some(Value::String(text)) => std::mem::take(text),
+        _ => String::new(),
+    }
+}
+
+/// `opt_string_field`, moving the string out of `value`.
+fn take_opt_string(value: &mut Value, key: &str) -> Option<String> {
+    match field_mut(value, key) {
+        Some(Value::String(text)) => Some(std::mem::take(text)),
+        _ => None,
+    }
+}
+
+fn field_mut<'a>(value: &'a mut Value, key: &str) -> Option<&'a mut Value> {
+    let Value::Object(pairs) = value else {
+        return None;
+    };
+    pairs
+        .iter_mut()
+        .find(|(name, _)| name == key)
+        .map(|(_, item)| item)
+}
+
 fn strings(value: &Value, key: &str) -> Vec<String> {
     array(value, key)
         .filter_map(|item| match item {
@@ -1241,13 +1311,6 @@ pub fn int_field(value: &Value, key: &str) -> i64 {
 /// One field of a JSON object.
 pub fn field_of<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     field(value, key)
-}
-
-fn opt_string_field(value: &Value, key: &str) -> Option<String> {
-    match field(value, key) {
-        Some(Value::String(text)) => Some(text.clone()),
-        _ => None,
-    }
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {

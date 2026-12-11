@@ -69,9 +69,13 @@ After this, **`search`**, **`get_context`**, **`find_references`**, etc. have ma
 - **(2.5) "Which scripts or docs name X?"** `named_in` on `find_references` and `impact_radius`: Python scripts calling a tool by name, docs naming a flag, string literals. A compiler cannot see these, so check them before a rename.
 - **"Where is the Game trait?"** `search` ranks the chunk that defines the names in the query first.
 
+### After commits and edits (2.7)
+
+No manual re-index is needed. Every lookup compares the index with git's HEAD and the indexed files' size and mtime and re-indexes what changed first; the reply says so in `index_refreshed`. A reply that starts with `index_behind` came from an index that could not be refreshed: its "not found" is not proof; run its `fix`. A new, uncommitted file in a folder with no indexed file yet is found at the next commit or `index`.
+
 ### Working in a git worktree (2.4)
 
-The server's index is the main checkout's. Pass **`worktree_root`** (the worktree's absolute path, the same value CoordinationHub's `register_agent` takes) to any read tool, or `--worktree PATH` on the CLI. Stele answers from the main index plus an in-memory overlay of the files that differ in the worktree (new, changed, deleted), re-checked by size and mtime on every call, so the answer is as current as grep. Replies add `worktree` and `overlay_files`. A server started inside a worktree that has no index of its own does this automatically. A `worktree_root` inside the server's own directory (for example a project below a parent folder the server runs in) answers from the main index.
+The server's index is the main checkout's. Pass **`worktree_root`** (the worktree's absolute path, the same value CoordinationHub's `register_agent` takes) to any read tool, or `--worktree PATH` on the CLI. Stele answers from the main index plus an in-memory overlay of the files that differ in the worktree (new, changed, deleted), re-checked by size and mtime on every call, so the answer is as current as grep. Replies add `worktree` and `overlay_files`. A server started inside a worktree that has no index of its own does this automatically, and so do the CLI read commands run there (2.7); `ready` and `doctor` there report the main index. A `worktree_root` inside the server's own directory (for example a project below a parent folder the server runs in) answers from the main index.
 
 ### Grep-first: searching = caching
 

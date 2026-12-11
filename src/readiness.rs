@@ -51,7 +51,6 @@ struct Counts {
     symbols: i64,
     indexed_at: Option<f64>,
     head: Option<String>,
-    roots: Vec<String>,
 }
 
 impl Counts {
@@ -69,22 +68,12 @@ impl Counts {
                 Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
                 _ => None,
             },
-            roots: match crate::store::field_of(value, "roots") {
-                Some(Value::Array(rows)) => rows
-                    .iter()
-                    .filter_map(|row| match row {
-                        Value::String(text) => Some(text.clone()),
-                        _ => None,
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            },
         }
     }
 }
 
 /// "42 s", "5 min", "3 h", "2 d".
-fn ago(secs: f64) -> String {
+pub(crate) fn ago(secs: f64) -> String {
     let secs = secs.max(0.0) as u64;
     match secs {
         0..=89 => format!("{secs} s"),
@@ -94,7 +83,7 @@ fn ago(secs: f64) -> String {
     }
 }
 
-fn short(commit: &str) -> &str {
+pub(crate) fn short(commit: &str) -> &str {
     &commit[..commit.len().min(8)]
 }
 
@@ -150,6 +139,38 @@ pub fn of_storage(storage: &Path, project: &Path, hints: &Hints) -> Ready {
         },
     };
     judge(&counts, project, hints, now)
+}
+
+/// The state of a linked worktree whose lookups answer from the main
+/// checkout's index at `main` plus an overlay of the files that differ in
+/// the worktree, re-checked on every call (2.7).
+pub fn of_worktree(main: &Path, hints: &Hints) -> Ready {
+    let root = crate::root::detect_project_root(main).unwrap_or_else(|| main.to_path_buf());
+    let config = crate::config::Config::load_at(Some(&root));
+    let Ok(storage) = crate::root::resolve_storage_dir(None, &config, Some(&root)) else {
+        return of_storage(&main.join(".stele-context"), &root, hints);
+    };
+    let base = of_storage(&storage, &root, hints);
+    if !base.ready() {
+        return Ready {
+            summary: clip(&format!("Main checkout's index: {}", base.summary)),
+            ..base
+        };
+    }
+    let counts = fs::read_to_string(storage.join("store").join(crate::store::SUMMARY_FILE))
+        .ok()
+        .and_then(|text| json::parse(&text).ok())
+        .map(|value| Counts::from_summary(&value));
+    let facts = counts
+        .map(|counts| format!("{} documents, {} symbols", counts.documents, counts.symbols))
+        .unwrap_or_else(|| "present".to_string());
+    Ready {
+        state: "ready".to_string(),
+        summary: clip(&format!(
+            "Worktree: lookups answer from the main checkout's index ({facts}) plus the files that differ here, re-checked on every call."
+        )),
+        fix: None,
+    }
 }
 
 /// The state of the store a server's engine holds.
@@ -212,17 +233,25 @@ fn judge(counts: &Counts, project: &Path, hints: &Hints, now: f64) -> Ready {
         "{} documents, {} symbols{when}",
         counts.documents, counts.symbols
     );
+    // 2.7: an index behind HEAD is ready. Every lookup compares the index
+    // with HEAD and the files on disk and refreshes it before it answers,
+    // so nothing has to be done by hand (`engine::fresh`).
     let current = crate::engine::gitindex::head_commit(project);
-    if let (Some(built), Some(head)) = (&counts.head, &current) {
-        if built != head {
+    if let Some(head) = &current {
+        let behind = match &counts.head {
+            Some(built) if built != head => Some(format!(
+                " at commit {}; HEAD is now {}",
+                short(built),
+                short(head)
+            )),
+            None => Some(format!("; no commit recorded, HEAD is {}", short(head))),
+            Some(_) => None,
+        };
+        if let Some(behind) = behind {
             return Ready {
-                state: "stale".to_string(),
-                summary: clip(&format!(
-                    "{facts} at commit {}; HEAD is now {}.",
-                    short(built),
-                    short(head)
-                )),
-                fix: Some(hints.index_call(&counts.roots)),
+                state: "ready".to_string(),
+                summary: clip(&format!("{facts}{behind}: the next lookup refreshes it.")),
+                fix: None,
             };
         }
     }
@@ -279,9 +308,13 @@ pub fn cli(storage_flag: Option<&Path>, as_json: bool) -> crate::contract::Respo
         Ok(path) => path,
         Err(message) => return fail(format!("ready: {message}")),
     };
-    let project = root.unwrap_or(cwd);
-    let hints = Hints::current(&project);
-    let ready = of_storage(&storage, &project, &hints);
+    let hints = Hints::current(root.as_deref().unwrap_or(&cwd));
+    // 2.7: a linked git worktree without an index of its own is answered
+    // from the main checkout's index plus an overlay of the worktree.
+    let ready = match crate::engine::overlay::auto_worktree(&cwd, storage_flag) {
+        Some((main, _)) => of_worktree(&main, &hints),
+        None => of_storage(&storage, &root.unwrap_or(cwd), &hints),
+    };
     if as_json {
         Response::text(0, &json::to_string(&ready.to_json()))
     } else {
@@ -309,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_empty_ready_and_stale() {
+    fn missing_empty_ready_and_behind() {
         let root = crate::test_dir("readiness-states");
         let storage = root.join(".store");
         fs::create_dir_all(root.join("src")).unwrap();
@@ -334,7 +367,9 @@ mod tests {
             ready.summary
         );
         assert!(ready.fix.is_none());
-        // HEAD moved since the index: stale.
+        // HEAD moved since the index: still ready (2.7; 2.6 said "stale"
+        // with a fix), because the next lookup refreshes it first. The
+        // summary says where the index and HEAD are.
         let summary = storage.join("store").join(crate::store::SUMMARY_FILE);
         let text = fs::read_to_string(&summary).unwrap();
         fs::write(
@@ -344,12 +379,26 @@ mod tests {
         .unwrap();
         fs::create_dir_all(root.join(".git")).unwrap();
         fs::write(root.join(".git/HEAD"), "bbbbbbbbbbbbbbbb\n").unwrap();
-        let stale = of_storage(&storage, &root, &plain);
-        assert_eq!(stale.state, "stale", "{}", stale.summary);
-        assert!(stale.summary.contains("aaaaaaaa"), "{}", stale.summary);
-        assert_eq!(stale.fix.as_deref(), Some("index paths=[\"src\"]"));
-        let line = json::to_string(&stale.to_json());
-        assert!(line.starts_with("{\"tool\":\"stele\""), "{line}");
+        let behind = of_storage(&storage, &root, &plain);
+        assert_eq!(behind.state, "ready", "{}", behind.summary);
+        assert!(
+            behind.summary.ends_with(
+                " at commit aaaaaaaa; HEAD is now bbbbbbbb: the next lookup refreshes it."
+            ),
+            "{}",
+            behind.summary
+        );
+        assert!(behind.fix.is_none());
+        let line = json::to_string(&behind.to_json());
+        assert!(
+            line.starts_with("{\"tool\":\"stele\",\"version\":"),
+            "{line}"
+        );
+        assert!(
+            line.contains("\"ready\":true,\"state\":\"ready\",\"summary\":"),
+            "{line}"
+        );
+        assert!(line.ends_with(",\"fix\":null}"), "{line}");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -393,6 +442,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(of_storage(&storage, &root, &hints(None)).state, "ready");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// S3 (2.7): `ready` in a linked worktree with no index of its own
+    /// reports the main checkout's index its lookups use (2.6 said
+    /// "missing"), and reading it creates nothing in the worktree.
+    #[test]
+    fn a_worktree_reports_the_main_index() {
+        let root = crate::test_dir("readiness-worktree");
+        let main = root.join("main");
+        let tree = root.join("wt");
+        let gitdir = main.join(".git").join("worktrees").join("wt");
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::write(main.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+        fs::create_dir_all(main.join("src")).unwrap();
+        fs::write(main.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        fs::create_dir_all(tree.join("src")).unwrap();
+        fs::write(tree.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(tree.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        {
+            let mut engine =
+                crate::engine::Engine::open_at(main.clone(), main.join(".stele-context")).unwrap();
+            engine.index(&["src".to_string()], false).unwrap();
+        }
+        let (found, _) = crate::engine::overlay::auto_worktree(&tree, None).unwrap();
+        let ready = of_worktree(&found, &hints(None));
+        assert_eq!(ready.state, "ready", "{}", ready.summary);
+        assert!(
+            ready.summary.starts_with(
+                "Worktree: lookups answer from the main checkout's index (1 documents"
+            ),
+            "{}",
+            ready.summary
+        );
+        assert!(ready.fix.is_none());
+        assert!(!tree.join(".stele-context").exists());
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -36,6 +36,7 @@ pub struct ParseError {
 
 pub fn parse(input: &str) -> Result<Value, ParseError> {
     let mut parser = Parser {
+        text: input,
         bytes: input.as_bytes(),
         index: 0,
     };
@@ -94,6 +95,7 @@ pub fn to_vec(value: &Value) -> Vec<u8> {
 }
 
 struct Parser<'a> {
+    text: &'a str,
     bytes: &'a [u8],
     index: usize,
 }
@@ -203,9 +205,13 @@ impl<'a> Parser<'a> {
         Ok(Value::Object(pairs))
     }
 
+    /// Runs between escapes are copied as `str` slices of the input: they
+    /// start and end at ASCII bytes, so they are whole characters and need
+    /// no second UTF-8 check, and a string without escapes is one exact
+    /// allocation (2.7).
     fn string(&mut self) -> Result<String, ParseError> {
         self.index += 1;
-        let mut out = Vec::new();
+        let mut out = String::new();
         loop {
             let rest = &self.bytes[self.index..];
             let special = rest
@@ -214,14 +220,21 @@ impl<'a> Parser<'a> {
             let Some(special) = special else {
                 return Err(self.error("unterminated string"));
             };
-            out.extend_from_slice(&rest[..special]);
+            let run = &self.text[self.index..self.index + special];
             self.index += special;
             match self.bytes[self.index] {
                 b'"' => {
                     self.index += 1;
-                    return String::from_utf8(out).map_err(|_| self.error("invalid utf-8"));
+                    // Every escape pushes at least one byte: empty means
+                    // there was none.
+                    if out.is_empty() {
+                        return Ok(run.to_string());
+                    }
+                    out.push_str(run);
+                    return Ok(out);
                 }
                 b'\\' => {
+                    out.push_str(run);
                     self.index += 1;
                     let esc = self
                         .bytes
@@ -230,17 +243,13 @@ impl<'a> Parser<'a> {
                         .ok_or_else(|| self.error("truncated escape"))?;
                     self.index += 1;
                     match esc {
-                        b'"' | b'\\' | b'/' => out.push(esc),
-                        b'b' => out.push(0x08),
-                        b'f' => out.push(0x0c),
-                        b'n' => out.push(b'\n'),
-                        b'r' => out.push(b'\r'),
-                        b't' => out.push(b'\t'),
-                        b'u' => {
-                            let ch = self.unicode_escape()?;
-                            let mut buf = [0u8; 4];
-                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                        }
+                        b'"' | b'\\' | b'/' => out.push(esc as char),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => out.push(self.unicode_escape()?),
                         _ => return Err(self.error("invalid escape")),
                     }
                 }
@@ -404,6 +413,20 @@ mod tests {
     fn string_escapes() {
         let value = parse(r#""a\"b\n\u0041""#).unwrap();
         assert_eq!(value, Value::String("a\"b\nA".to_string()));
+    }
+
+    /// 2.7: runs between escapes are copied as `str` slices; multibyte
+    /// characters next to escapes and at either end stay whole.
+    #[test]
+    fn multibyte_runs_around_escapes() {
+        let value = parse(r#"["héllo", "é\tβ\u00e9ß", "\u4e2d文", "", "\n"]"#).unwrap();
+        let want = ["héllo", "é\tβéß", "中文", "", "\n"];
+        assert_eq!(
+            value,
+            Value::Array(want.iter().map(|text| Value::string(*text)).collect())
+        );
+        assert!(parse(r#""\u00""#).is_err());
+        assert!(parse(r#""\u00é0""#).is_err());
     }
 }
 

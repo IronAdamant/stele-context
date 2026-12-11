@@ -12,7 +12,8 @@ use std::path::PathBuf;
 
 pub fn run() -> i32 {
     let args: Vec<String> = env::args_os().skip(1).map(lossy).collect();
-    dispatch(&args).emit()
+    // The process exits once the reply is written (`main`).
+    dispatch_as(&args, true).emit()
 }
 
 pub fn dispatch_in(cwd: PathBuf, args: &[String]) -> Response {
@@ -30,11 +31,18 @@ pub fn dispatch_in(cwd: PathBuf, args: &[String]) -> Response {
 }
 
 pub fn dispatch(args: &[String]) -> Response {
+    dispatch_as(args, false)
+}
+
+fn dispatch_as(args: &[String], exiting: bool) -> Response {
     if invoked_as_mcp() {
         return crate::mcp::serve();
     }
     match parse(args) {
-        Ok(parsed) => parsed.run(),
+        Ok(mut parsed) => {
+            parsed.exiting = exiting;
+            parsed.run()
+        }
         Err(message) => Response::failure(
             "",
             EXIT_USAGE,
@@ -91,6 +99,11 @@ struct Parsed {
     cwd: Option<PathBuf>,
     /// 2.4 `--worktree PATH`: answer a read command for that git worktree.
     worktree: Option<String>,
+    /// The process exits right after this reply (`run`, not `dispatch`):
+    /// the engine's memory is left to the exit instead of being freed one
+    /// allocation at a time first (2.7). The store lock goes with the
+    /// process, as before.
+    exiting: bool,
 }
 
 impl Parsed {
@@ -129,11 +142,37 @@ impl Parsed {
                 }
             },
         };
-        let opened = if command == "detect" || command == "index" {
+        // 2.7: in a linked git worktree with no index of its own, a read
+        // command answers from the main checkout's index plus an overlay of
+        // this worktree, as the MCP server does (it used to fail
+        // `not_indexed` and leave an empty `.stele-context/` here).
+        let auto_tree = if self.worktree.is_none() && WORKTREE_COMMANDS.contains(&command.as_str())
+        {
+            crate::engine::overlay::auto_worktree(&cwd, self.storage.as_deref())
+        } else {
+            None
+        };
+        // 2.7: a lookup on the main index checks it against HEAD and the
+        // files on disk while the store loads (`Engine::open_lookup`).
+        let lookup = LOOKUP_COMMANDS.contains(&command.as_str());
+        let mut checked = None;
+        let opened = if let Some((main, _)) = &auto_tree {
+            Engine::open_from(main.clone(), None)
+        } else if command == "detect" || command == "index" {
             Engine::open_detect(cwd, self.storage.as_deref())
+        } else if lookup && self.worktree.is_none() {
+            Engine::open_lookup(cwd, self.storage.as_deref()).map(|(engine, drift)| {
+                checked = Some(drift);
+                engine
+            })
         } else {
             Engine::open_from(cwd, self.storage.as_deref())
         };
+        let worktree = self.worktree.clone().or_else(|| {
+            auto_tree
+                .as_ref()
+                .map(|(_, tree)| tree.display().to_string())
+        });
         let mut engine = match opened {
             Ok(engine) => engine,
             Err(message) => {
@@ -201,7 +240,17 @@ impl Parsed {
                 ),
             );
         }
-        let result = match self.worktree.as_deref() {
+        // 2.7: a lookup on the main index first brings it up to date with
+        // HEAD and the files on disk (`engine::fresh`).
+        let prepared = if worktree.is_none() && lookup {
+            let drift = checked.unwrap_or_else(|| engine.drift());
+            engine.refresh_for(drift, |paths| {
+                format!("stele-context index {}", paths.join(" "))
+            })
+        } else {
+            None
+        };
+        let result = match worktree.as_deref() {
             Some(tree) if WORKTREE_COMMANDS.contains(&command.as_str()) => {
                 let mut overlays = crate::engine::overlay::Overlays::new();
                 overlays
@@ -216,7 +265,13 @@ impl Parsed {
             )),
             None => self.execute(&mut engine),
         };
-        match result {
+        let result = result.map(|mut value| {
+            if let Some(before) = prepared {
+                before.apply(&mut value);
+            }
+            value
+        });
+        let response = match result {
             Ok(value) => {
                 if self.human {
                     Response::text(0, &crate::json::to_string(&value))
@@ -229,7 +284,11 @@ impl Parsed {
                 EXIT_ERROR,
                 ErrorBody::new("command_failed", message, "see the message"),
             ),
+        };
+        if self.exiting {
+            std::mem::forget(engine);
         }
+        response
     }
 
     fn execute(&self, engine: &mut Engine) -> Result<Value, String> {
@@ -457,8 +516,8 @@ impl Parsed {
     }
 }
 
-/// The commands `--worktree` applies to (the MCP read tools).
-/// Commands that read the index and mean nothing on an empty one.
+/// Commands that read the index and mean nothing on an empty one; they
+/// refresh an index that is behind before they answer (2.7).
 const LOOKUP_COMMANDS: &[&str] = &[
     "search",
     "search-text",
@@ -471,6 +530,7 @@ const LOOKUP_COMMANDS: &[&str] = &[
     "map",
 ];
 
+/// The commands `--worktree` applies to (the MCP read tools).
 const WORKTREE_COMMANDS: &[&str] = &[
     "search",
     "search-text",
@@ -541,6 +601,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         note_body: None,
         worktree: None,
         cwd: None,
+        exiting: false,
     };
     let mut index = 0usize;
     let mut command_seen = false;
@@ -818,7 +879,7 @@ mod tests {
     fn version_line_is_twenty_bytes() {
         let response = dispatch(&["--version".to_string()]);
         assert_eq!(response.code, 0);
-        assert_eq!(response.stdout, b"stele-context 2.6.1\n");
+        assert_eq!(response.stdout, b"stele-context 2.7.0\n");
         assert_eq!(response.stdout.len(), 20);
     }
 
@@ -830,7 +891,7 @@ mod tests {
         let value = json::parse(text.trim_end()).unwrap();
         let rendered = json::to_string(&value);
         assert!(rendered.contains("\"ok\":true"));
-        assert!(rendered.contains("\"version\":\"2.6.1\""));
+        assert!(rendered.contains("\"version\":\"2.7.0\""));
         assert!(rendered.contains("\"implementation\":\"rust\""));
         assert!(rendered.contains("No 2.0 store yet") || rendered.contains("native store"));
     }
@@ -842,6 +903,122 @@ mod tests {
         let text = std::str::from_utf8(&response.stdout).unwrap();
         assert!(text.contains("\"ok\":false"));
         assert!(text.contains("unknown command"));
+    }
+
+    fn write(path: &std::path::Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn run_in(cwd: &std::path::Path, args: &[&str]) -> crate::json::Value {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        let response = dispatch_in(cwd.to_path_buf(), &args);
+        let text = std::str::from_utf8(&response.stdout).unwrap();
+        json::parse(text.trim_end()).unwrap()
+    }
+
+    /// S1 (2.7): a CLI lookup after a commit answers from HEAD's files and
+    /// says it refreshed the index; 2.6 answered "not defined" in silence.
+    #[test]
+    fn a_lookup_after_a_commit_refreshes_the_index() {
+        let root = crate::test_dir("cli-refresh");
+        write(&root.join(".git/HEAD"), "ref: refs/heads/main\n");
+        write(
+            &root.join(".git/refs/heads/main"),
+            &format!("{}\n", "1".repeat(40)),
+        );
+        write(&root.join("src/a.rs"), "pub fn alpha() {}\n");
+        let indexed = run_in(&root, &["index", "src"]);
+        assert!(json::to_string(&indexed).contains("\"ok\":true"));
+        write(&root.join("src/b.rs"), "pub fn gamma() {}\n");
+        write(
+            &root.join(".git/refs/heads/main"),
+            &format!("{}\n", "2".repeat(40)),
+        );
+        let found = run_in(&root, &["find-definition", "gamma"]);
+        let result = crate::store::field_of(&found, "result").cloned().unwrap();
+        assert_eq!(
+            crate::store::int_field(&result, "count"),
+            1,
+            "{}",
+            json::to_string(&found)
+        );
+        assert!(crate::store::string_field(&result, "index_refreshed")
+            .starts_with("The index was behind HEAD (built at 11111111, HEAD is 22222222)"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// S1 (2.7): uncommitted edits, deletions and new files made between
+    /// two CLI lookups are seen by the second (the check runs beside the
+    /// store load, `Engine::open_lookup`), and a current index adds nothing.
+    #[test]
+    fn edits_between_two_lookups_are_seen_by_the_second() {
+        let root = crate::test_dir("cli-edits");
+        write(&root.join(".git/HEAD"), "ref: refs/heads/main\n");
+        write(
+            &root.join(".git/refs/heads/main"),
+            &format!("{}\n", "1".repeat(40)),
+        );
+        write(&root.join("src/a.rs"), "pub fn alpha() {}\n");
+        write(&root.join("src/b.rs"), "pub fn beta() {}\n");
+        run_in(&root, &["index", "src"]);
+        let result =
+            |found: &crate::json::Value| crate::store::field_of(found, "result").cloned().unwrap();
+        let first = result(&run_in(&root, &["find-definition", "alpha"]));
+        assert_eq!(crate::store::int_field(&first, "count"), 1);
+        assert!(crate::store::field_of(&first, "index_refreshed").is_none());
+        write(
+            &root.join("src/a.rs"),
+            "pub fn alpha() {}\npub fn new_helper() {}\n",
+        );
+        std::fs::remove_file(root.join("src/b.rs")).unwrap();
+        write(&root.join("src/c.rs"), "pub fn gamma() {}\n");
+        let second = result(&run_in(&root, &["find-definition", "new_helper"]));
+        assert_eq!(crate::store::int_field(&second, "count"), 1);
+        assert!(
+            crate::store::string_field(&second, "index_refreshed").starts_with(
+                "3 files changed, deleted or added on disk since the index; refreshed it in "
+            )
+        );
+        let third = result(&run_in(&root, &["find-definition", "gamma"]));
+        assert_eq!(crate::store::int_field(&third, "count"), 1);
+        assert!(crate::store::field_of(&third, "index_refreshed").is_none());
+        let gone = result(&run_in(&root, &["find-definition", "beta"]));
+        assert_eq!(crate::store::int_field(&gone, "count"), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// S3 (2.7): in a linked worktree with no index of its own, a CLI read
+    /// command answers from the main index plus the worktree's files (2.6
+    /// failed `not_indexed` and left an empty `.stele-context/` there).
+    #[test]
+    fn a_read_command_in_a_worktree_uses_the_main_index() {
+        let root = crate::test_dir("cli-worktree");
+        let main = root.join("main");
+        let tree = root.join("wt");
+        let gitdir = main.join(".git").join("worktrees").join("wt");
+        write(&main.join(".git/HEAD"), "ref: refs/heads/main\n");
+        write(&gitdir.join("commondir"), "../..\n");
+        write(&main.join("src/a.rs"), "pub fn alpha() {}\n");
+        write(&tree.join("src/a.rs"), "pub fn alpha() {}\n");
+        write(&tree.join("src/b.rs"), "pub fn only_in_tree() {}\n");
+        write(
+            &tree.join(".git"),
+            &format!("gitdir: {}\n", gitdir.display()),
+        );
+        run_in(&main, &["index", "src"]);
+        let found = run_in(&tree, &["find-definition", "only_in_tree"]);
+        let rendered = json::to_string(&found);
+        assert!(rendered.contains("\"ok\":true"), "{rendered}");
+        let result = crate::store::field_of(&found, "result").cloned().unwrap();
+        assert_eq!(crate::store::int_field(&result, "count"), 1, "{rendered}");
+        assert_eq!(
+            crate::store::int_field(&result, "overlay_files"),
+            1,
+            "{rendered}"
+        );
+        assert!(!tree.join(".stele-context").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

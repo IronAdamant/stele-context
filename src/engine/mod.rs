@@ -2,6 +2,7 @@
 //! Public methods take a project-relative path and honor mtime+size.
 
 mod fingerprint;
+pub(crate) mod fresh;
 pub(crate) mod gitindex;
 mod migrate;
 mod name_variants;
@@ -72,6 +73,9 @@ pub struct Engine {
     /// An index job's counter and stop flag (2.6): `index` ticks it per
     /// file and stops early when it says so.
     progress: Option<std::sync::Arc<progress::Progress>>,
+    /// New files a refresh offered to `index` that its walk left out
+    /// (ignored): not offered again by this process (2.7, `fresh`).
+    not_indexed: std::cell::RefCell<HashSet<String>>,
 }
 
 impl Engine {
@@ -105,6 +109,49 @@ impl Engine {
         })
     }
 
+    /// True when an index of `paths` walks every top-level folder and file
+    /// the index holds (or the index is empty), so the commit it is built
+    /// at can be recorded (2.7).
+    fn covers_roots(&self, paths: &[String]) -> bool {
+        if self.store.state.documents.is_empty() || whole_project(paths) || !self.rooted {
+            return true;
+        }
+        let named: Vec<String> = paths
+            .iter()
+            .map(|path| {
+                rel_of(&self.cwd, &self.cwd.join(path))
+                    .replace('\\', "/")
+                    .trim_end_matches('/')
+                    .to_string()
+            })
+            .collect();
+        self.indexed_roots()
+            .iter()
+            .all(|root| named.iter().any(|path| path == root || path.is_empty()))
+    }
+
+    /// The folder arguments among `paths`, as `/`-separated document-path
+    /// prefixes (`.` and files left out). Stored paths use the platform's
+    /// separator, so callers compare with `/` on both sides.
+    fn folder_prefixes(&self, paths: &[String]) -> Vec<String> {
+        paths
+            .iter()
+            .filter_map(|path| {
+                let abs = self.cwd.join(path);
+                abs.is_dir().then(|| {
+                    // The key `collect` gives the folder's files, cut there.
+                    let key = if self.rooted {
+                        rel_of(&self.cwd, &abs)
+                    } else {
+                        absolute_text(&self.cwd, path)
+                    };
+                    key.replace('\\', "/").trim_end_matches('/').to_string()
+                })
+            })
+            .filter(|prefix| prefix != "." && !prefix.is_empty())
+            .collect()
+    }
+
     /// The top-level folders the index holds documents under.
     pub fn indexed_roots(&self) -> Vec<String> {
         match crate::store::field_of(&self.store.state.summary(), "roots") {
@@ -123,14 +170,34 @@ impl Engine {
         let root = detect_project_root(&cwd);
         let loaded = config::load(root.as_deref());
         let storage = resolve_storage_dir(storage_flag, &loaded, root.as_deref())?;
-        Self::finish(cwd, storage, loaded, false, root.is_some())
+        Self::finish(cwd, storage, loaded, false, root, false).map(|(engine, _)| engine)
     }
 
     pub fn open_from(cwd: PathBuf, storage_flag: Option<&Path>) -> Result<Engine, String> {
         let root = detect_project_root(&cwd);
         let loaded = config::load(root.as_deref());
         let storage = resolve_storage_dir(storage_flag, &loaded, root.as_deref())?;
-        Self::finish(cwd, storage, loaded, false, root.is_some())
+        Self::finish(cwd, storage, loaded, false, root, false).map(|(engine, _)| engine)
+    }
+
+    /// `open_from` for a CLI lookup (2.7), with how the index differs from
+    /// the project (`drift`). The look at HEAD and the indexed folders runs
+    /// on a second thread while this one parses the store, so it adds
+    /// little to the lookup's time; the answer is still built only after
+    /// both are done.
+    pub(crate) fn open_lookup(
+        cwd: PathBuf,
+        storage_flag: Option<&Path>,
+    ) -> Result<(Engine, fresh::Drift), String> {
+        let root = detect_project_root(&cwd);
+        let loaded = config::load(root.as_deref());
+        let storage = resolve_storage_dir(storage_flag, &loaded, root.as_deref())?;
+        let (engine, disk) = Self::finish(cwd, storage, loaded, false, root, true)?;
+        let drift = match disk {
+            Some(disk) => engine.drift_from(disk),
+            None => engine.drift(),
+        };
+        Ok((engine, drift))
     }
 
     /// Open for `detect`. Document rows are enough while every indexed file
@@ -139,22 +206,27 @@ impl Engine {
         let root = detect_project_root(&cwd);
         let loaded = config::load(root.as_deref());
         let storage = resolve_storage_dir(storage_flag, &loaded, root.as_deref())?;
-        Self::finish(cwd, storage, loaded, true, root.is_some())
+        Self::finish(cwd, storage, loaded, true, root, false).map(|(engine, _)| engine)
     }
 
     pub fn open_at(cwd: PathBuf, storage: PathBuf) -> Result<Engine, String> {
         let root = detect_project_root(&cwd);
         let loaded = config::load(root.as_deref());
-        Self::finish(cwd, storage, loaded, false, root.is_some())
+        Self::finish(cwd, storage, loaded, false, root, false).map(|(engine, _)| engine)
     }
 
+    /// `look`: also look at HEAD and the indexed folders while the store
+    /// loads (`fresh::look`); `Some` only when that ran over the documents
+    /// the engine holds.
     fn finish(
         cwd: PathBuf,
         storage: PathBuf,
         loaded: config::Config,
         documents_only: bool,
-        rooted: bool,
-    ) -> Result<Engine, String> {
+        root: Option<PathBuf>,
+        look: bool,
+    ) -> Result<(Engine, Option<fresh::Disk>), String> {
+        let rooted = root.is_some();
         // Without a root, document paths are absolute, so they need 1.5.2's
         // resolved form now. With one, only project_root's text does, and
         // that is resolved when it is first printed.
@@ -165,12 +237,24 @@ impl Engine {
         };
         let legacy = storage.join("stele_context.db");
         let documents_only = documents_only && !legacy.is_file();
-        let mut store = if documents_only {
-            Store::open_documents(&storage)?
+        let (mut store, mut disk) = if documents_only {
+            (Store::open_documents(&storage)?, None)
+        } else if look {
+            // `project_dir()` of the engine being opened.
+            let project = root.unwrap_or_else(|| cwd.clone());
+            let at = &cwd;
+            Store::open_beside(&storage, |text| {
+                let docs = crate::store::documents_in(text)?;
+                let none = HashSet::new();
+                (!docs.is_empty())
+                    .then(|| (docs.len(), fresh::look(&project, at, rooted, &docs, &none)))
+            })?
         } else {
-            Store::open(&storage)?
+            (Store::open(&storage)?, None)
         };
         if legacy.is_file() {
+            // A migration replaces the documents the look was taken over.
+            disk = None;
             let err_path = storage.join("store").join("migrate-error.txt");
             if let Err(err) = migrate::migrate_if_needed(&storage, &cwd, &mut store) {
                 let _ = fs::write(&err_path, &err);
@@ -205,6 +289,7 @@ impl Engine {
             failures: 0,
             overlay: false,
             progress: None,
+            not_indexed: std::cell::RefCell::new(HashSet::new()),
         })
         .map(|mut engine| {
             if !engine.documents_only {
@@ -212,7 +297,12 @@ impl Engine {
                 engine.store.state.inserts = engine.store.state.chunks.len() as u64;
                 engine.file_lines_once();
             }
-            engine
+            // Only a look over the documents the engine holds counts (a
+            // snapshot whose whole parse failed loads empty).
+            let disk = disk
+                .filter(|(looked, _)| *looked == engine.store.state.documents.len())
+                .map(|(_, disk)| disk);
+            (engine, disk)
         })
     }
 
@@ -441,6 +531,7 @@ impl Engine {
         let head_moved = head
             .as_deref()
             .is_some_and(|head| head != self.store.state.indexed_head);
+        let covers_all = self.covers_roots(paths);
         if self.documents_only && !force && !self.store.state.documents.is_empty() {
             if !head_moved {
                 if let Some(result) = self.index_if_unchanged(paths)? {
@@ -521,7 +612,10 @@ impl Engine {
             self.drop_unseen(paths, &seen);
         }
         let removed = before as i64 - self.store.state.documents.len() as i64;
-        if let Some(head) = head.as_ref().filter(|_| stopped.is_none()) {
+        // 2.7: the commit is recorded only by a run that covered every
+        // folder the index holds; indexing one file after a commit does not
+        // make the rest current.
+        if let Some(head) = head.as_ref().filter(|_| stopped.is_none() && covers_all) {
             self.store.state.indexed_head = head.clone();
         }
         if !indexed_rows.is_empty() || removed > 0 || force || (head_moved && stopped.is_none()) {
@@ -1828,15 +1922,13 @@ impl Engine {
                 ("chunk_count", Value::Int(count)),
             ]));
         }
-        let whole = paths.is_empty() || paths.iter().any(|path| path == "." || path == "./");
-        if whole
-            && self
-                .store
-                .state
-                .documents
-                .iter()
-                .any(|doc| !seen.contains(doc.path.as_str()))
-        {
+        // A file gone from a folder being indexed must be dropped: that is
+        // not "unchanged" (2.7).
+        let whole = whole_project(paths);
+        let prefixes = self.folder_prefixes(paths);
+        if self.store.state.documents.iter().any(|doc| {
+            !seen.contains(doc.path.as_str()) && (whole || under_any(&prefixes, &doc.path))
+        }) {
             return Ok(None);
         }
         Ok(Some(Value::object(vec![
@@ -1924,26 +2016,17 @@ impl Engine {
     }
 
     fn drop_unseen(&mut self, paths: &[String], seen: &[String]) {
-        let whole = paths.is_empty() || paths.iter().any(|path| path == "." || path == "./");
-        let prefixes: Vec<String> = paths
-            .iter()
-            .filter_map(|path| {
-                let abs = self.cwd.join(path);
-                abs.is_dir()
-                    .then(|| normalize(path).trim_end_matches('/').to_string())
-            })
-            .filter(|prefix| prefix != "." && !prefix.is_empty())
-            .collect();
+        let whole = whole_project(paths);
+        // Stored paths use the platform's separator (`\` on Windows), so
+        // both sides are compared with `/` (2.7: on Windows nothing under a
+        // folder argument was ever dropped).
+        let prefixes = self.folder_prefixes(paths);
+        let seen: HashSet<&str> = seen.iter().map(String::as_str).collect();
         let drop_doc = |path: &str| {
-            if seen.iter().any(|item| item == path) {
+            if seen.contains(path) {
                 return false;
             }
-            if whole {
-                return true;
-            }
-            prefixes
-                .iter()
-                .any(|prefix| path == prefix || path.starts_with(&format!("{prefix}/")))
+            whole || under_any(&prefixes, path)
         };
         self.store
             .state
@@ -2324,7 +2407,7 @@ pub(crate) fn content_sha(rel: &str, bytes: &[u8]) -> String {
     }
 }
 
-fn rel_of(cwd: &Path, path: &Path) -> String {
+pub(crate) fn rel_of(cwd: &Path, path: &Path) -> String {
     crate::walk::native_sep(&path.strip_prefix(cwd).unwrap_or(path).to_string_lossy())
 }
 
@@ -2351,6 +2434,20 @@ pub(crate) fn absolute_text(cwd: &Path, text: &str) -> String {
 
 fn normalize(path: &str) -> String {
     crate::walk::native_sep(path)
+}
+
+/// `paths` names the whole project: none, `.` or `./`.
+fn whole_project(paths: &[String]) -> bool {
+    paths.is_empty() || paths.iter().any(|path| path == "." || path == "./")
+}
+
+/// The stored document path `path` (either separator) is one of the
+/// `/`-separated `prefixes` or lies under one.
+fn under_any(prefixes: &[String], path: &str) -> bool {
+    let path = path.replace('\\', "/");
+    prefixes
+        .iter()
+        .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))
 }
 
 fn mtime_ns(meta: &fs::Metadata) -> i64 {

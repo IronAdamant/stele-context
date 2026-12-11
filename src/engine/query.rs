@@ -1158,8 +1158,10 @@ impl Engine {
         let paths: Vec<&str> = docs[..cutoff].iter().map(|doc| doc.path.as_str()).collect();
         let mut prefix = paths[0].to_string();
         for path in &paths[1..] {
+            // Stored paths use `\` on Windows: cut at either separator
+            // (2.7; before, a Windows prefix was always empty).
             while !path.starts_with(&prefix) {
-                match prefix.rfind('/') {
+                match prefix.rfind(['/', '\\']) {
                     Some(at) => prefix.truncate(at),
                     None => prefix.clear(),
                 }
