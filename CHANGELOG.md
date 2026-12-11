@@ -18,6 +18,7 @@ From an audit on Windows of whether Stele answers from a stale index without say
 
 - The freshness check on a current index (Windows 11, release build, generated Rust projects of 50 files per folder): about 6 ms on 1,000 indexed files and 55 ms on 10,000, plus 1 to 4 ms to read HEAD. The first design, one `fs::metadata` per file, cost 230 ms and 2.2 to 3.2 s on the same trees (Windows opens each file), so the check lists each folder once instead.
 - For comparison, 2.6.1 on the 1,000-file tree: `index crates` with nothing changed 1.0 s, a CLI `find-definition` 0.33 s, cold index 35 s (10,000 files: 6 min).
+- End to end, the CLI `find-definition` on 1,020 generated Rust files in 20 crates (Windows 11, release builds, a fresh git repository each, 14 runs per cell interleaved between the two versions, medians; other builds were running on the machine, so single runs spread by up to 3x: minimum and maximum in brackets). Current index: 2.6.1 63 ms (48 to 183), 2.7.0 69 ms (56 to 218). One commit touching 3 files: 2.6.1 64 ms (45 to 114) and answers from the old index; 2.7.0 320 ms (267 to 474) and answers from the refreshed one; 2.6.1 reaches the same answer only with `index crates` first: 433 ms in all (302 to 554). One uncommitted edit of 1 file: 2.6.1 63 ms (48 to 109), stale; 2.7.0 257 ms (206 to 389), refreshed; 2.6.1 with `index crates` first 392 ms (305 to 1,163). So the check costs about 6 ms on a current index, and a refresh costs what the changed files cost plus about 200 ms to load and save the 1,000-file store.
 
 ### Upgrading
 
