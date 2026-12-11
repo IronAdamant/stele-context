@@ -12,7 +12,8 @@ use std::path::PathBuf;
 
 pub fn run() -> i32 {
     let args: Vec<String> = env::args_os().skip(1).map(lossy).collect();
-    dispatch(&args).emit()
+    // The process exits once the reply is written (`main`).
+    dispatch_as(&args, true).emit()
 }
 
 pub fn dispatch_in(cwd: PathBuf, args: &[String]) -> Response {
@@ -30,11 +31,18 @@ pub fn dispatch_in(cwd: PathBuf, args: &[String]) -> Response {
 }
 
 pub fn dispatch(args: &[String]) -> Response {
+    dispatch_as(args, false)
+}
+
+fn dispatch_as(args: &[String], exiting: bool) -> Response {
     if invoked_as_mcp() {
         return crate::mcp::serve();
     }
     match parse(args) {
-        Ok(parsed) => parsed.run(),
+        Ok(mut parsed) => {
+            parsed.exiting = exiting;
+            parsed.run()
+        }
         Err(message) => Response::failure(
             "",
             EXIT_USAGE,
@@ -91,6 +99,11 @@ struct Parsed {
     cwd: Option<PathBuf>,
     /// 2.4 `--worktree PATH`: answer a read command for that git worktree.
     worktree: Option<String>,
+    /// The process exits right after this reply (`run`, not `dispatch`):
+    /// the engine's memory is left to the exit instead of being freed one
+    /// allocation at a time first (2.7). The store lock goes with the
+    /// process, as before.
+    exiting: bool,
 }
 
 impl Parsed {
@@ -258,7 +271,7 @@ impl Parsed {
             }
             value
         });
-        match result {
+        let response = match result {
             Ok(value) => {
                 if self.human {
                     Response::text(0, &crate::json::to_string(&value))
@@ -271,7 +284,11 @@ impl Parsed {
                 EXIT_ERROR,
                 ErrorBody::new("command_failed", message, "see the message"),
             ),
+        };
+        if self.exiting {
+            std::mem::forget(engine);
         }
+        response
     }
 
     fn execute(&self, engine: &mut Engine) -> Result<Value, String> {
@@ -584,6 +601,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         note_body: None,
         worktree: None,
         cwd: None,
+        exiting: false,
     };
     let mut index = 0usize;
     let mut command_seen = false;
