@@ -170,14 +170,34 @@ impl Engine {
         let root = detect_project_root(&cwd);
         let loaded = config::load(root.as_deref());
         let storage = resolve_storage_dir(storage_flag, &loaded, root.as_deref())?;
-        Self::finish(cwd, storage, loaded, false, root.is_some())
+        Self::finish(cwd, storage, loaded, false, root, false).map(|(engine, _)| engine)
     }
 
     pub fn open_from(cwd: PathBuf, storage_flag: Option<&Path>) -> Result<Engine, String> {
         let root = detect_project_root(&cwd);
         let loaded = config::load(root.as_deref());
         let storage = resolve_storage_dir(storage_flag, &loaded, root.as_deref())?;
-        Self::finish(cwd, storage, loaded, false, root.is_some())
+        Self::finish(cwd, storage, loaded, false, root, false).map(|(engine, _)| engine)
+    }
+
+    /// `open_from` for a CLI lookup (2.7), with how the index differs from
+    /// the project (`drift`). The look at HEAD and the indexed folders runs
+    /// on a second thread while this one parses the store, so it adds
+    /// little to the lookup's time; the answer is still built only after
+    /// both are done.
+    pub(crate) fn open_lookup(
+        cwd: PathBuf,
+        storage_flag: Option<&Path>,
+    ) -> Result<(Engine, fresh::Drift), String> {
+        let root = detect_project_root(&cwd);
+        let loaded = config::load(root.as_deref());
+        let storage = resolve_storage_dir(storage_flag, &loaded, root.as_deref())?;
+        let (engine, disk) = Self::finish(cwd, storage, loaded, false, root, true)?;
+        let drift = match disk {
+            Some(disk) => engine.drift_from(disk),
+            None => engine.drift(),
+        };
+        Ok((engine, drift))
     }
 
     /// Open for `detect`. Document rows are enough while every indexed file
@@ -186,22 +206,27 @@ impl Engine {
         let root = detect_project_root(&cwd);
         let loaded = config::load(root.as_deref());
         let storage = resolve_storage_dir(storage_flag, &loaded, root.as_deref())?;
-        Self::finish(cwd, storage, loaded, true, root.is_some())
+        Self::finish(cwd, storage, loaded, true, root, false).map(|(engine, _)| engine)
     }
 
     pub fn open_at(cwd: PathBuf, storage: PathBuf) -> Result<Engine, String> {
         let root = detect_project_root(&cwd);
         let loaded = config::load(root.as_deref());
-        Self::finish(cwd, storage, loaded, false, root.is_some())
+        Self::finish(cwd, storage, loaded, false, root, false).map(|(engine, _)| engine)
     }
 
+    /// `look`: also look at HEAD and the indexed folders while the store
+    /// loads (`fresh::look`); `Some` only when that ran over the documents
+    /// the engine holds.
     fn finish(
         cwd: PathBuf,
         storage: PathBuf,
         loaded: config::Config,
         documents_only: bool,
-        rooted: bool,
-    ) -> Result<Engine, String> {
+        root: Option<PathBuf>,
+        look: bool,
+    ) -> Result<(Engine, Option<fresh::Disk>), String> {
+        let rooted = root.is_some();
         // Without a root, document paths are absolute, so they need 1.5.2's
         // resolved form now. With one, only project_root's text does, and
         // that is resolved when it is first printed.
@@ -212,12 +237,24 @@ impl Engine {
         };
         let legacy = storage.join("stele_context.db");
         let documents_only = documents_only && !legacy.is_file();
-        let mut store = if documents_only {
-            Store::open_documents(&storage)?
+        let (mut store, mut disk) = if documents_only {
+            (Store::open_documents(&storage)?, None)
+        } else if look {
+            // `project_dir()` of the engine being opened.
+            let project = root.unwrap_or_else(|| cwd.clone());
+            let at = &cwd;
+            Store::open_beside(&storage, |text| {
+                let docs = crate::store::documents_in(text)?;
+                let none = HashSet::new();
+                (!docs.is_empty())
+                    .then(|| (docs.len(), fresh::look(&project, at, rooted, &docs, &none)))
+            })?
         } else {
-            Store::open(&storage)?
+            (Store::open(&storage)?, None)
         };
         if legacy.is_file() {
+            // A migration replaces the documents the look was taken over.
+            disk = None;
             let err_path = storage.join("store").join("migrate-error.txt");
             if let Err(err) = migrate::migrate_if_needed(&storage, &cwd, &mut store) {
                 let _ = fs::write(&err_path, &err);
@@ -260,7 +297,12 @@ impl Engine {
                 engine.store.state.inserts = engine.store.state.chunks.len() as u64;
                 engine.file_lines_once();
             }
-            engine
+            // Only a look over the documents the engine holds counts (a
+            // snapshot whose whole parse failed loads empty).
+            let disk = disk
+                .filter(|(looked, _)| *looked == engine.store.state.documents.len())
+                .map(|(_, disk)| disk);
+            (engine, disk)
         })
     }
 

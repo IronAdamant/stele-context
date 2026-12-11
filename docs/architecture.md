@@ -135,7 +135,7 @@ The mtime+size fast path means most unchanged files are detected without even op
 3. Answer. The reply says what was refreshed (index_refreshed).
 ```
 
-`src/engine/fresh.rs`. Step 2 lists folders instead of a stat per file because on Windows `fs::metadata` opens the file (about 0.2 ms each with Defender on, 2.2 to 3.2 s on 10,000 files) while a listing carries size and mtime for free (55 ms on 10,000). A refresh has the first lookup's wait (10 s); past it, the rest runs as an index job and the lookup answers "building". The commit is recorded only by an index run that covers every top-level folder the index holds.
+`src/engine/fresh.rs`. Step 2 lists folders instead of a stat per file because on Windows `fs::metadata` opens the file (about 0.2 ms each with Defender on, 2.2 to 3.2 s on 10,000 files) while a listing carries size and mtime for free (55 ms on 10,000). A refresh has the first lookup's wait (10 s); past it, the rest runs as an index job and the lookup answers "building". The commit is recorded only by an index run that covers every top-level folder the index holds. A CLI lookup does steps 1 and 2 on a second thread over the snapshot's document rows while the main thread parses the whole store, and answers only after both; the MCP server has its store loaded already and does them before each lookup.
 
 ## Storage Layout
 

@@ -110,6 +110,42 @@ fn a_current_index_does_not_drift() {
     assert_eq!(drift.head.as_deref(), Some("1".repeat(40).as_str()));
 }
 
+/// The CLI looks at HEAD and the folders on a second thread while the store
+/// loads (`open_lookup`): it must see exactly what `drift` sees, a commit
+/// and every kind of file change included.
+#[test]
+fn the_look_beside_the_load_sees_what_drift_sees() {
+    let project = Project::new("beside");
+    let storage = project.root.join(".stele-context");
+    let open = || Engine::open_lookup(project.root.clone(), Some(&storage)).unwrap();
+    project.engine().index(&["src".to_string()], false).unwrap();
+    let (engine, drift) = open();
+    assert!(drift.is_current(), "{drift:?}");
+    assert_eq!(drift.head.as_deref(), Some("1".repeat(40).as_str()));
+    drop(engine);
+    project.commit('2');
+    write(
+        &project.root.join("src/a.rs"),
+        "pub fn alpha() -> u32 {\n    12\n}\n",
+    );
+    fs::remove_file(project.root.join("src/b.rs")).unwrap();
+    write(&project.root.join("src/c.rs"), "pub fn gamma() {}\n");
+    let (engine, drift) = open();
+    let again = engine.drift();
+    assert!(drift.head_moved());
+    assert_eq!(drift.head, again.head);
+    assert_eq!(drift.indexed_head, again.indexed_head);
+    let rel =
+        |name: &str| super::super::rel_of(&project.root, &project.root.join("src").join(name));
+    assert_eq!(drift.changed, vec![rel("a.rs")]);
+    assert_eq!(drift.gone, vec![rel("b.rs")]);
+    assert_eq!(drift.added, vec![rel("c.rs")]);
+    assert_eq!(
+        (drift.changed, drift.gone, drift.added),
+        (again.changed, again.gone, again.added)
+    );
+}
+
 /// S1: after a commit, a lookup answers from the files at HEAD, not from the
 /// index of the commit before.
 #[test]

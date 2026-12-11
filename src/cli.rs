@@ -139,10 +139,19 @@ impl Parsed {
         } else {
             None
         };
+        // 2.7: a lookup on the main index checks it against HEAD and the
+        // files on disk while the store loads (`Engine::open_lookup`).
+        let lookup = LOOKUP_COMMANDS.contains(&command.as_str());
+        let mut checked = None;
         let opened = if let Some((main, _)) = &auto_tree {
             Engine::open_from(main.clone(), None)
         } else if command == "detect" || command == "index" {
             Engine::open_detect(cwd, self.storage.as_deref())
+        } else if lookup && self.worktree.is_none() {
+            Engine::open_lookup(cwd, self.storage.as_deref()).map(|(engine, drift)| {
+                checked = Some(drift);
+                engine
+            })
         } else {
             Engine::open_from(cwd, self.storage.as_deref())
         };
@@ -220,8 +229,11 @@ impl Parsed {
         }
         // 2.7: a lookup on the main index first brings it up to date with
         // HEAD and the files on disk (`engine::fresh`).
-        let prepared = if worktree.is_none() && LOOKUP_COMMANDS.contains(&command.as_str()) {
-            engine.refresh_before(|paths| format!("stele-context index {}", paths.join(" ")))
+        let prepared = if worktree.is_none() && lookup {
+            let drift = checked.unwrap_or_else(|| engine.drift());
+            engine.refresh_for(drift, |paths| {
+                format!("stele-context index {}", paths.join(" "))
+            })
         } else {
             None
         };
@@ -915,6 +927,46 @@ mod tests {
         );
         assert!(crate::store::string_field(&result, "index_refreshed")
             .starts_with("The index was behind HEAD (built at 11111111, HEAD is 22222222)"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// S1 (2.7): uncommitted edits, deletions and new files made between
+    /// two CLI lookups are seen by the second (the check runs beside the
+    /// store load, `Engine::open_lookup`), and a current index adds nothing.
+    #[test]
+    fn edits_between_two_lookups_are_seen_by_the_second() {
+        let root = crate::test_dir("cli-edits");
+        write(&root.join(".git/HEAD"), "ref: refs/heads/main\n");
+        write(
+            &root.join(".git/refs/heads/main"),
+            &format!("{}\n", "1".repeat(40)),
+        );
+        write(&root.join("src/a.rs"), "pub fn alpha() {}\n");
+        write(&root.join("src/b.rs"), "pub fn beta() {}\n");
+        run_in(&root, &["index", "src"]);
+        let result =
+            |found: &crate::json::Value| crate::store::field_of(found, "result").cloned().unwrap();
+        let first = result(&run_in(&root, &["find-definition", "alpha"]));
+        assert_eq!(crate::store::int_field(&first, "count"), 1);
+        assert!(crate::store::field_of(&first, "index_refreshed").is_none());
+        write(
+            &root.join("src/a.rs"),
+            "pub fn alpha() {}\npub fn new_helper() {}\n",
+        );
+        std::fs::remove_file(root.join("src/b.rs")).unwrap();
+        write(&root.join("src/c.rs"), "pub fn gamma() {}\n");
+        let second = result(&run_in(&root, &["find-definition", "new_helper"]));
+        assert_eq!(crate::store::int_field(&second, "count"), 1);
+        assert!(
+            crate::store::string_field(&second, "index_refreshed").starts_with(
+                "3 files changed, deleted or added on disk since the index; refreshed it in "
+            )
+        );
+        let third = result(&run_in(&root, &["find-definition", "gamma"]));
+        assert_eq!(crate::store::int_field(&third, "count"), 1);
+        assert!(crate::store::field_of(&third, "index_refreshed").is_none());
+        let gone = result(&run_in(&root, &["find-definition", "beta"]));
+        assert_eq!(crate::store::int_field(&gone, "count"), 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 

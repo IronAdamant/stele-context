@@ -11,6 +11,12 @@
 //!   microseconds per entry); the same listings show new files in those
 //!   folders.
 //!
+//! Both are `look`, which needs no `Engine`. A CLI lookup runs it on a
+//! second thread over the snapshot's document rows while the main thread
+//! parses the whole store (`Engine::open_lookup`), and builds no answer
+//! before both are done; a server, whose store is already loaded, runs it
+//! in full before each lookup.
+//!
 //! When nothing differs the lookup answers at once. When something does,
 //! the index is brought up to date first (`Engine::refresh`): after a commit
 //! or checkout, the folders it covers (the incremental index: files whose
@@ -31,9 +37,9 @@ use crate::json::Value;
 use crate::readiness::{ago, short};
 use crate::store::Document;
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// What a refresh did.
@@ -106,77 +112,119 @@ impl Drift {
     }
 }
 
+/// What HEAD and the files on disk say beside a list of indexed documents.
+#[derive(Debug, Default)]
+pub(crate) struct Disk {
+    pub head: Option<String>,
+    pub changed: Vec<String>,
+    pub gone: Vec<String>,
+    pub added: Vec<String>,
+}
+
+/// Read HEAD in the checkout at `project`, and list each folder that holds
+/// one of `docs` (paths as `collect` keys them under `cwd`): which changed
+/// size or mtime, which are gone, which files of an indexed kind are new
+/// there (less `skipped`). Needs no `Engine`, so a CLI lookup runs it on
+/// its own thread while the store loads.
+pub(crate) fn look(
+    project: &Path,
+    cwd: &Path,
+    rooted: bool,
+    docs: &[Document],
+    skipped: &HashSet<String>,
+) -> Disk {
+    let mut disk = Disk {
+        head: gitindex::head_commit(project),
+        ..Disk::default()
+    };
+    // The indexed files of each folder, by file name (borrowed from the
+    // document paths: nothing is allocated per document).
+    let mut folders: HashMap<&Path, HashMap<&OsStr, &Document>> = HashMap::new();
+    for doc in docs {
+        let path = Path::new(&doc.path);
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            continue;
+        };
+        folders.entry(dir).or_default().insert(name, doc);
+    }
+    for (dir, mut docs) in folders {
+        let dir = cwd.join(dir);
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                let Some(doc) = docs.remove(name.as_os_str()) else {
+                    if kind.is_file() && new_candidate(&name) {
+                        let rel = key_of(cwd, rooted, &dir.join(&name));
+                        if !skipped.contains(&rel) {
+                            disk.added.push(rel);
+                        }
+                    }
+                    continue;
+                };
+                // A listing gives a link's own stamp; the index has the
+                // target's.
+                let meta = if kind.is_symlink() {
+                    fs::metadata(dir.join(&name))
+                } else {
+                    entry.metadata()
+                };
+                match meta {
+                    Ok(meta) if meta.len() == doc.size && mtime_ns(&meta) == doc.mtime_ns => {}
+                    Ok(_) => disk.changed.push(doc.path.clone()),
+                    Err(_) => disk.gone.push(doc.path.clone()),
+                }
+            }
+        }
+        // Not listed (or the folder is gone).
+        disk.gone
+            .extend(docs.into_values().map(|doc| doc.path.clone()));
+    }
+    disk
+}
+
+/// The document path `collect` gives the file at `abs`.
+fn key_of(cwd: &Path, rooted: bool, abs: &Path) -> String {
+    if rooted {
+        super::rel_of(cwd, abs)
+    } else {
+        super::absolute_text(cwd, &abs.to_string_lossy())
+    }
+}
+
 impl Engine {
     /// Compare the index with HEAD and with the files on disk (see the
     /// module notes). An overlay re-checks its worktree on every call and
     /// an empty index is built by the first lookup, so both are current.
     pub(crate) fn drift(&self) -> Drift {
-        let mut drift = Drift {
-            indexed_head: self.store.state.indexed_head.clone(),
-            ..Drift::default()
-        };
         if self.overlay || self.store.state.documents.is_empty() {
-            return drift;
-        }
-        drift.head = gitindex::head_commit(&self.project_dir());
-        // The indexed files of each folder, by file name.
-        let mut folders: HashMap<PathBuf, HashMap<OsString, &Document>> = HashMap::new();
-        for doc in &self.store.state.documents {
-            let abs = self.cwd.join(&doc.path);
-            let (Some(dir), Some(name)) = (abs.parent(), abs.file_name()) else {
-                continue;
+            return Drift {
+                indexed_head: self.store.state.indexed_head.clone(),
+                ..Drift::default()
             };
-            folders
-                .entry(dir.to_path_buf())
-                .or_default()
-                .insert(name.to_os_string(), doc);
         }
-        let skipped = self.not_indexed.borrow();
-        for (dir, mut docs) in folders {
-            if let Ok(entries) = fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    let Ok(kind) = entry.file_type() else {
-                        continue;
-                    };
-                    let Some(doc) = docs.remove(&name) else {
-                        if kind.is_file() && new_candidate(&name) {
-                            let abs = dir.join(&name);
-                            let rel = self.key_of(&abs);
-                            if !skipped.contains(&rel) {
-                                drift.added.push(rel);
-                            }
-                        }
-                        continue;
-                    };
-                    // A listing gives a link's own stamp; the index has
-                    // the target's.
-                    let meta = if kind.is_symlink() {
-                        fs::metadata(dir.join(&name))
-                    } else {
-                        entry.metadata()
-                    };
-                    match meta {
-                        Ok(meta) if meta.len() == doc.size && mtime_ns(&meta) == doc.mtime_ns => {}
-                        Ok(_) => drift.changed.push(doc.path.clone()),
-                        Err(_) => drift.gone.push(doc.path.clone()),
-                    }
-                }
-            }
-            // Not listed (or the folder is gone).
-            drift
-                .gone
-                .extend(docs.into_values().map(|doc| doc.path.clone()));
-        }
-        drift
+        let disk = look(
+            &self.project_dir(),
+            &self.cwd,
+            self.rooted,
+            &self.store.state.documents,
+            &self.not_indexed.borrow(),
+        );
+        self.drift_from(disk)
     }
 
-    /// The document path `collect` gives the file at `abs`.
-    fn key_of(&self, abs: &Path) -> String {
-        if self.rooted {
-            super::rel_of(&self.cwd, abs)
-        } else {
-            super::absolute_text(&self.cwd, &abs.to_string_lossy())
+    /// The drift `disk` shows against this index; `disk` was looked at
+    /// over this index's own documents (a CLI lookup looks while its store
+    /// loads, `Engine::open_lookup`).
+    pub(crate) fn drift_from(&self, disk: Disk) -> Drift {
+        Drift {
+            indexed_head: self.store.state.indexed_head.clone(),
+            head: disk.head,
+            changed: disk.changed,
+            gone: disk.gone,
+            added: disk.added,
         }
     }
 
@@ -412,6 +460,15 @@ impl Engine {
     /// None when the index is current. `fix` renders the index call.
     pub(crate) fn refresh_before(&mut self, fix: impl Fn(&[String]) -> String) -> Option<Before> {
         let drift = self.drift();
+        self.refresh_for(drift, fix)
+    }
+
+    /// `refresh_before` with the drift already measured (`open_lookup`).
+    pub(crate) fn refresh_for(
+        &mut self,
+        drift: Drift,
+        fix: impl Fn(&[String]) -> String,
+    ) -> Option<Before> {
         if drift.is_current() {
             return None;
         }
