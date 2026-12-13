@@ -427,13 +427,13 @@ pub fn serve_with(storage: Option<&std::path::Path>) -> Response {
 
 /// True when a tool call mutates the store or opts an already-opted-in project
 /// (`.stele-context.toml`) into building its index on first lookup (#153).
-/// Pure read-only tools and lookups on an untouched repository return `false`
-/// so `serve-mcp` creates zero `.stele-context/` files or lockfiles.
+/// Pure read-only tools, lookups on an untouched repository, and `detect_changes`
+/// when no store exists yet return `false` so `serve-mcp` creates zero
+/// `.stele-context/` or `.git/stele-context/` files or lockfiles.
 fn is_write_call(name: &str, args: &Value, opted_in: bool) -> bool {
     match name {
         "index"
         | "remove"
-        | "detect_changes"
         | "rebuild_symbols"
         | "prune_history"
         | "save_kv_state"
@@ -1452,7 +1452,7 @@ fn run_tool(engine: &mut Engine, name: &str, args: &Value) -> Result<Value, Stri
         }
         "remove" => engine.remove(&path),
         "detect_changes" => {
-            if flag(args, "working_tree") {
+            if flag(args, "working_tree") && !engine.is_ephemeral() {
                 engine.index_working_tree();
             }
             let only = string_list(args, "document_paths");

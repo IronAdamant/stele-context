@@ -89,6 +89,12 @@ impl Engine {
         self.store.state.documents.len()
     }
 
+    /// True when this engine is backed by an in-memory ephemeral store and
+    /// must not create files, locks, or coordination state on disk (#153).
+    pub fn is_ephemeral(&self) -> bool {
+        self.store.is_ephemeral()
+    }
+
     /// The project root this engine indexes (its marker directory), else
     /// its working directory.
     pub fn project_dir(&self) -> PathBuf {
@@ -576,7 +582,7 @@ impl Engine {
     }
 
     pub fn register_server_agent(&self) {
-        if self.server_agent.is_empty() {
+        if self.server_agent.is_empty() || self.store.is_ephemeral() {
             return;
         }
         let root = self
@@ -720,10 +726,10 @@ impl Engine {
             {
                 let _ = self.prune_history(None, Some(self.max_history_entries));
             }
-            if !self.overlay {
+            if !self.overlay && !self.store.is_ephemeral() {
                 crate::locks::note_indexed(&self.cwd, &fresh, &self.server_agent);
             }
-            if !self.server_agent.is_empty() {
+            if !self.server_agent.is_empty() && !self.overlay && !self.store.is_ephemeral() {
                 crate::locks::hold_shared(&self.cwd, &fresh, &self.server_agent, now_secs());
             }
         }
@@ -756,6 +762,56 @@ impl Engine {
         limit: usize,
         agent: &str,
     ) -> Result<Value, String> {
+        // 2.8 (#153): on an unindexed/ephemeral store (no snapshot on disk yet),
+        // answer read-only without touching `.stele-context/`, `changes.jsonl`,
+        // `.git/info/exclude`, or `.git/stele-context/coordination.json`.
+        if self.store.is_ephemeral() && !self.overlay {
+            let mut new_rows = Vec::new();
+            if scan_new && self.rooted {
+                let files = collect(
+                    &self.cwd,
+                    &[".".to_string()],
+                    self.respect_gitignore,
+                    &self.skip_dirs,
+                    self.rooted,
+                )?;
+                let wanted: Option<HashSet<String>> =
+                    only.filter(|paths| !paths.is_empty()).map(|paths| {
+                        paths
+                            .iter()
+                            .map(|path| {
+                                path.replace('\\', "/").trim_start_matches("./").to_string()
+                            })
+                            .collect()
+                    });
+                for (rel, _) in &files {
+                    if let Some(wanted) = &wanted {
+                        let norm = rel.replace('\\', "/");
+                        if !wanted.contains(&norm) {
+                            continue;
+                        }
+                    }
+                    new_rows.push(Value::object(vec![
+                        ("path", Value::string(rel)),
+                        ("reason", Value::string("New file (scan)")),
+                    ]));
+                }
+            }
+            let mut result = Value::object(vec![
+                ("unchanged", Value::Array(Vec::new())),
+                ("modified", Value::Array(Vec::new())),
+                ("new", Value::Array(new_rows)),
+                ("removed", Value::Array(Vec::new())),
+                ("conflicts", Value::Array(Vec::new())),
+                ("kv_restored", Value::Int(0)),
+                ("kv_reprocessed", Value::Int(0)),
+                ("indexed", Value::Bool(false)),
+            ]);
+            if limit > 0 {
+                truncate_detect(&mut result, limit);
+            }
+            return Ok(result);
+        }
         let agent = if agent.is_empty() {
             self.server_agent.clone()
         } else {
@@ -977,7 +1033,7 @@ impl Engine {
             kv_reprocessed += reprocessed;
             self.reindex_file(rel, &abs, &meta)?;
         }
-        if !modified.is_empty() && !self.overlay {
+        if !modified.is_empty() && !self.overlay && !self.store.is_ephemeral() {
             let paths: Vec<String> = modified
                 .iter()
                 .map(|row| crate::store::string_field(row, "path"))
@@ -985,7 +1041,7 @@ impl Engine {
                 .collect();
             crate::locks::note_change(&self.cwd, &paths, &agent, "modified");
         }
-        if !removed.is_empty() && !self.overlay {
+        if !removed.is_empty() && !self.overlay && !self.store.is_ephemeral() {
             crate::locks::note_change(&self.cwd, &removed, &agent, "removed");
         }
         // A memory chunk is reported but stays stored, so it alone changes
@@ -1036,7 +1092,7 @@ impl Engine {
         self.store.state.locks.retain(|lock| lock.path != rel);
         self.drop_path(&rel);
         self.rebuild_bm25();
-        if !self.overlay {
+        if !self.overlay && !self.store.is_ephemeral() {
             crate::locks::note_change(
                 &self.cwd,
                 std::slice::from_ref(&rel),
@@ -1462,6 +1518,9 @@ impl Engine {
             reason: String::new(),
         };
         self.store.state.change_log.push(row.clone());
+        if self.store.is_ephemeral() {
+            return;
+        }
         let path = self.storage.join("store").join("changes.jsonl");
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)

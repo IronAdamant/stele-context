@@ -18,6 +18,7 @@ Chronological record of development activity on Stele Context, maintained for LL
 - `src/mcp/mod.rs`, `src/cli.rs`, `src/store/mod.rs`, `src/locks.rs`, `src/root.rs`: deferred on-disk store open on untouched repos (`serve-mcp` + read calls create zero `.stele-context/` or `.git/stele-context/` files/dirs until explicit write/opt-in), idempotent `.git/info/exclude` registration (`ensure_git_exclude`), and `--no-optional-locks` + `GIT_OPTIONAL_LOCKS=0` via `git_readonly()` on all read-only git calls.
 - `src/mcp/groups.rs`: dynamic `AGENTS.md` -> `GEMINI.md` fallback with accurate file labels and live `refresh()` support.
 - `README.md` & `docs/architecture.md`: updated live tool counts (`26/44/62`) and `tools/list` byte sizes (`10,290/14,580/19,181`), retired legacy 1.x Python/SQLite notes in `docs/architecture.md`, and added doc-parity + git-lock hygiene tests.
+- Adversarial hardening (`2.8.0`): synced `npm/stele-context/package.json` (`2.8.0`) with automated `Cargo.toml`/`npm`/`server.json` manifest parity check (`tests/doc_and_hygiene_parity.rs`), guarded CLI `detect` and MCP `detect_changes` on unindexed repos to return a read-only unindexed report (`indexed: false`) creating zero `.stele-context/` or `.git/stele-context/` files and leaving `.git/info/exclude` untouched, and failed closed (`EXIT_USAGE` / `EXIT_ERROR`, `"ok": false`) on invalid CLI `impact-radius --direction` values and error-only graph replies.
 
 ## 2026-12-11 - 2.7.0: no stale answer in silence
 

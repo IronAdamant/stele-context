@@ -132,6 +132,23 @@ impl Parsed {
         if command == "serve-mcp" {
             return crate::mcp::serve_with(self.storage.as_deref());
         }
+        if command == "impact-radius" {
+            if let Some(dir) = self.direction.as_deref() {
+                if !dir.is_empty() && !matches!(dir, "dependents" | "dependencies" | "both") {
+                    return Response::failure(
+                        "impact-radius",
+                        EXIT_USAGE,
+                        ErrorBody::new(
+                            "usage",
+                            format!(
+                                "invalid direction '{dir}'; expected 'dependents', 'dependencies', or 'both'"
+                            ),
+                            "pass --direction dependents, dependencies, or both",
+                        ),
+                    );
+                }
+            }
+        }
         let cwd = match self.cwd.clone() {
             Some(path) => path,
             None => match env::current_dir() {
@@ -195,7 +212,7 @@ impl Parsed {
         }
         let readonly_cli = match command.as_str() {
             "stats" | "project-brief" | "enrichment-plan" | "history" | "session-reads"
-            | "get-context" | "get-annotations" => true,
+            | "get-context" | "get-annotations" | "detect" => true,
             "search-history" => self.outcome.is_none(),
             "annotations" => matches!(self.action.as_deref().unwrap_or("get"), "get" | "search"),
             "document-lock" => {
@@ -516,20 +533,34 @@ impl Parsed {
                     named_in: self.named_in,
                 },
             )),
-            "impact-radius" => Ok(engine.impact_radius_dir(
-                self.symbol.as_deref().unwrap_or(positional),
-                self.document.as_deref(),
-                self.chunk_id.as_deref(),
-                self.depth.unwrap_or(2),
-                self.summary_mode,
-                self.named_in,
-                self.direction.as_deref().unwrap_or("dependents"),
-            )),
-            "coupling" => Ok(engine.coupling_mode(
-                positional,
-                self.mode.as_deref().unwrap_or("edges"),
-                self.significance.unwrap_or(0.0),
-            )),
+            "impact-radius" => {
+                let value = engine.impact_radius_dir(
+                    self.symbol.as_deref().unwrap_or(positional),
+                    self.document.as_deref(),
+                    self.chunk_id.as_deref(),
+                    self.depth.unwrap_or(2),
+                    self.summary_mode,
+                    self.named_in,
+                    self.direction.as_deref().unwrap_or("dependents"),
+                );
+                if let Some(message) = error_only_message(&value) {
+                    Err(message)
+                } else {
+                    Ok(value)
+                }
+            }
+            "coupling" => {
+                let value = engine.coupling_mode(
+                    positional,
+                    self.mode.as_deref().unwrap_or("edges"),
+                    self.significance.unwrap_or(0.0),
+                );
+                if let Some(message) = error_only_message(&value) {
+                    Err(message)
+                } else {
+                    Ok(value)
+                }
+            }
             "search-history" => {
                 let sid = self.session.as_deref().unwrap_or("default");
                 if let Some(outcome) = self.outcome.as_deref() {
@@ -693,6 +724,11 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         }
         if let Some(value) = arg.strip_prefix("--search-mode=") {
             parsed.search_mode = value.to_string();
+            index += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--direction=") {
+            parsed.direction = Some(value.to_string());
             index += 1;
             continue;
         }
@@ -875,6 +911,27 @@ fn field_clone(value: &crate::json::Value, key: &str) -> Option<crate::json::Val
 
 fn object_field(value: &crate::json::Value, key: &str) -> crate::json::Value {
     field_clone(value, key).unwrap_or(crate::json::Value::object(vec![]))
+}
+
+/// Match MCP's `only_error`: an object carrying only `error` (and optional
+/// `hint`) represents a command failure and must return non-zero + `"ok":false`.
+fn error_only_message(value: &Value) -> Option<String> {
+    let Value::Object(pairs) = value else {
+        return None;
+    };
+    if !pairs.iter().all(|(key, _)| key == "error" || key == "hint") {
+        return None;
+    }
+    pairs.iter().find_map(|(key, item)| {
+        if key == "error" {
+            Some(match item {
+                Value::String(text) => text.clone(),
+                other => crate::json::to_string(other),
+            })
+        } else {
+            None
+        }
+    })
 }
 
 fn take_value(args: &[String], index: &mut usize) -> Result<String, String> {

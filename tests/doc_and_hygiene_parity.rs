@@ -219,3 +219,89 @@ fn architecture_doc_describes_rust_native_store_without_retired_1x_internals() {
         );
     }
 }
+
+fn json_string_field<'a>(value: &'a stele_context::json::Value, key: &str) -> Option<&'a str> {
+    let stele_context::json::Value::Object(pairs) = value else {
+        return None;
+    };
+    pairs.iter().find_map(|(k, v)| {
+        if k == key {
+            match v {
+                stele_context::json::Value::String(s) => Some(s.as_str()),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    })
+}
+
+fn cargo_toml_package_version(text: &str) -> Option<String> {
+    let mut in_package = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("version") {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let val = rest.trim().trim_matches('"');
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn manifest_versions_match_cargo_toml() {
+    let root = repo_root();
+    let cargo_raw = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
+    let cargo_ver =
+        cargo_toml_package_version(&cargo_raw).expect("version in Cargo.toml [package]");
+    assert_eq!(
+        cargo_ver,
+        env!("CARGO_PKG_VERSION"),
+        "Cargo.toml version must match CARGO_PKG_VERSION"
+    );
+
+    let npm_raw = fs::read_to_string(root.join("npm/stele-context/package.json"))
+        .expect("read npm/stele-context/package.json");
+    let npm_json = stele_context::json::parse(&npm_raw).expect("parse npm package.json");
+    let npm_ver = json_string_field(&npm_json, "version")
+        .expect("version field in npm/stele-context/package.json");
+    assert_eq!(
+        npm_ver, cargo_ver,
+        "npm/stele-context/package.json version must match Cargo.toml"
+    );
+
+    let server_raw = fs::read_to_string(root.join("server.json")).expect("read server.json");
+    let server_json = stele_context::json::parse(&server_raw).expect("parse server.json");
+    let server_ver =
+        json_string_field(&server_json, "version").expect("top-level version in server.json");
+    assert_eq!(
+        server_ver, cargo_ver,
+        "server.json top-level version must match Cargo.toml"
+    );
+    if let stele_context::json::Value::Object(pairs) = &server_json {
+        if let Some((_, stele_context::json::Value::Array(pkgs))) =
+            pairs.iter().find(|(k, _)| k == "packages")
+        {
+            for (idx, pkg) in pkgs.iter().enumerate() {
+                let pkg_ver = json_string_field(pkg, "version")
+                    .expect("version field in server.json packages entry");
+                assert_eq!(
+                    pkg_ver, cargo_ver,
+                    "server.json packages[{idx}].version must match Cargo.toml"
+                );
+            }
+        }
+    }
+}

@@ -517,3 +517,265 @@ fn serve_mcp_zero_pollution_git_exclude_and_persisted_session_reads() {
     let reads = srv2.ok_call("get_session_read_files", r#"{"session_id":"persist-s1"}"#);
     assert!(json::to_string(&reads).contains("lib.rs"), "{reads:?}");
 }
+
+fn snapshot_tree(root: &Path) -> std::collections::BTreeSet<String> {
+    fn walk(base: &Path, dir: &Path, out: &mut std::collections::BTreeSet<String>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(base)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if path.is_dir() {
+                out.insert(format!("{rel}/"));
+                walk(base, &path, out);
+            } else {
+                out.insert(rel);
+            }
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn run_cli(cwd: &Path, args: &[&str]) -> (std::process::ExitStatus, Value, String) {
+    let output = Command::new(BINARY)
+        .current_dir(cwd)
+        .args(args)
+        .env_remove("STELE_TOOLS")
+        .env_remove("STELE_DISABLE")
+        .env_remove("STELE_CONTEXT_STORAGE_DIR")
+        .env_remove("STELE_WORKTREE_ROOT")
+        .output()
+        .expect("run stele-context cli");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let parsed = json::parse(stdout.trim()).unwrap_or(Value::Null);
+    (output.status, parsed, stdout)
+}
+
+/// Regression (#153): CLI `detect` and MCP `detect_changes` on an untouched,
+/// un-opted-in git repo with no store create ZERO files or dirs (no
+/// `.stele-context/`, no `changes.jsonl`, no `.git/stele-context/`, and no
+/// edits to `.git/info/exclude`), while still working normally once indexed.
+#[test]
+fn detect_and_detect_changes_create_zero_files_on_untouched_git_repo() {
+    let repo = TempRepo::new("detect-zero-pollution", true);
+    repo.write("src/lib.rs", "pub fn alpha() -> u32 {\n    7\n}\n");
+    // Commit src/lib.rs so git state mirrors a real untouched repository.
+    for args in [
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test"][..],
+        &["add", "src/lib.rs"][..],
+        &["commit", "-q", "-m", "initial"][..],
+    ] {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&repo.dir)
+            .status()
+            .expect("git setup");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    let exclude_path = repo.dir.join(".git").join("info").join("exclude");
+    let exclude_before = fs::read_to_string(&exclude_path).ok();
+    let tree_before = snapshot_tree(&repo.dir);
+
+    // 1. CLI `detect` (default scan-new and --no-scan-new) must touch zero files.
+    let (status, cli_val, cli_raw) = run_cli(&repo.dir, &["detect"]);
+    assert!(status.success(), "CLI detect failed: {cli_raw}");
+    assert_eq!(get(&cli_val, "ok"), Some(&Value::Bool(true)), "{cli_raw}");
+    let cli_res = get(&cli_val, "result").expect("result field");
+    assert_eq!(
+        get(cli_res, "indexed"),
+        Some(&Value::Bool(false)),
+        "{cli_raw}"
+    );
+    assert!(
+        json::to_string(cli_res).contains("lib.rs"),
+        "expected unindexed src/lib.rs in new list: {cli_raw}"
+    );
+    assert!(field_arr(cli_res, "modified").is_empty(), "{cli_raw}");
+    assert!(field_arr(cli_res, "removed").is_empty(), "{cli_raw}");
+
+    let (status_noscan, noscan_val, noscan_raw) = run_cli(&repo.dir, &["detect", "--no-scan-new"]);
+    assert!(status_noscan.success(), "{noscan_raw}");
+    assert!(
+        field_arr(get(&noscan_val, "result").unwrap(), "new").is_empty(),
+        "{noscan_raw}"
+    );
+
+    assert_eq!(
+        snapshot_tree(&repo.dir),
+        tree_before,
+        "CLI detect must create 0 files/dirs on untouched repo"
+    );
+    assert_eq!(
+        fs::read_to_string(&exclude_path).ok(),
+        exclude_before,
+        "CLI detect must not edit .git/info/exclude"
+    );
+
+    // 2. MCP `detect_changes` (plain, document_paths+full, scan_new=false, and batch) must touch zero files.
+    {
+        let mut srv = McpServer::start(&repo.dir, "standard");
+        let plain = srv.ok_call("detect_changes", "{}");
+        assert_eq!(
+            get(&plain, "indexed"),
+            Some(&Value::Bool(false)),
+            "{plain:?}"
+        );
+        assert!(json::to_string(&plain).contains("lib.rs"), "{plain:?}");
+
+        let scoped = srv.ok_call(
+            "detect_changes",
+            r#"{"document_paths":["src/lib.rs"],"scan_new":true,"full":true}"#,
+        );
+        assert_eq!(
+            get(&scoped, "indexed"),
+            Some(&Value::Bool(false)),
+            "{scoped:?}"
+        );
+        assert!(field_arr(&scoped, "modified").is_empty(), "{scoped:?}");
+        assert!(json::to_string(&scoped).contains("lib.rs"), "{scoped:?}");
+
+        let noscan = srv.ok_call("detect_changes", r#"{"scan_new":false}"#);
+        assert_eq!(
+            get(&noscan, "indexed"),
+            Some(&Value::Bool(false)),
+            "{noscan:?}"
+        );
+        assert!(field_arr(&noscan, "new").is_empty(), "{noscan:?}");
+
+        let batched = srv.ok_call(
+            "batch",
+            r#"{"operations":[{"method":"detect_changes","params":{}},{"method":"detect_changes_and_update","params":{"scan_new":false}}]}"#,
+        );
+        assert!(
+            json::to_string(&batched).contains("\"success\":true"),
+            "{batched:?}"
+        );
+    }
+
+    assert_eq!(
+        snapshot_tree(&repo.dir),
+        tree_before,
+        "MCP detect_changes must create 0 files/dirs on untouched repo"
+    );
+    assert!(
+        !repo.dir.join(".stele-context").exists(),
+        "no .stele-context/ after detect / detect_changes"
+    );
+    assert!(
+        !repo.dir.join(".git").join("stele-context").exists(),
+        "no .git/stele-context/ after detect / detect_changes"
+    );
+    assert_eq!(
+        fs::read_to_string(&exclude_path).ok(),
+        exclude_before,
+        "MCP detect_changes must not edit .git/info/exclude"
+    );
+
+    // 3. Once opted in via `index`, `detect` still detects and updates modified files normally.
+    let (idx_status, _, idx_raw) = run_cli(&repo.dir, &["index", "src"]);
+    assert!(idx_status.success(), "index failed: {idx_raw}");
+    repo.write("src/lib.rs", "pub fn alpha() -> u32 {\n    99\n}\n");
+    let (after_status, after_val, after_raw) = run_cli(&repo.dir, &["detect"]);
+    assert!(after_status.success(), "{after_raw}");
+    let after_res = get(&after_val, "result").expect("result");
+    assert_eq!(
+        field_arr(after_res, "modified").len(),
+        1,
+        "expected modified file after opt-in index: {after_raw}"
+    );
+}
+
+/// Regression: CLI `impact-radius --direction <invalid>` must fail closed with
+/// non-zero exit code and `"ok": false` (matching MCP `impact_radius` `isError: true`).
+#[test]
+fn cli_impact_radius_rejects_invalid_direction_with_nonzero_exit() {
+    let repo = TempRepo::new("cli-impact-dir", true);
+    repo.write("src/leaf.rs", "pub fn core_leaf() -> u32 {\n    42\n}\n");
+    repo.write(
+        "src/mid.rs",
+        "pub fn middle_step() -> u32 {\n    core_leaf()\n}\n",
+    );
+    repo.write(
+        "src/top.rs",
+        "pub fn top_caller() -> u32 {\n    middle_step()\n}\n",
+    );
+
+    let (idx_status, _, idx_raw) = run_cli(&repo.dir, &["index", "src"]);
+    assert!(idx_status.success(), "index failed: {idx_raw}");
+
+    for args in [
+        &[
+            "impact-radius",
+            "--symbol",
+            "middle_step",
+            "--direction",
+            "bogus",
+        ][..],
+        &[
+            "impact-radius",
+            "--symbol",
+            "middle_step",
+            "--direction=sideways",
+        ][..],
+    ] {
+        let (status, val, raw) = run_cli(&repo.dir, args);
+        assert!(
+            !status.success(),
+            "CLI impact-radius with invalid direction must exit non-zero: {raw}"
+        );
+        assert_eq!(
+            get(&val, "ok"),
+            Some(&Value::Bool(false)),
+            "CLI impact-radius with invalid direction must return ok:false: {raw}"
+        );
+        assert_eq!(field_str(&val, "command"), "impact-radius", "{raw}");
+        assert!(
+            raw.contains("invalid direction"),
+            "expected invalid direction message: {raw}"
+        );
+    }
+
+    // Valid directions continue to succeed with exit 0 and ok:true.
+    let (dep_status, dep_val, dep_raw) = run_cli(
+        &repo.dir,
+        &[
+            "impact-radius",
+            "--symbol",
+            "middle_step",
+            "--direction",
+            "dependencies",
+        ],
+    );
+    assert!(dep_status.success(), "{dep_raw}");
+    assert_eq!(get(&dep_val, "ok"), Some(&Value::Bool(true)), "{dep_raw}");
+    assert!(
+        dep_raw.contains("leaf.rs") && !dep_raw.contains("top.rs"),
+        "{dep_raw}"
+    );
+
+    let (both_status, both_val, both_raw) = run_cli(
+        &repo.dir,
+        &[
+            "impact-radius",
+            "--symbol",
+            "middle_step",
+            "--direction",
+            "both",
+        ],
+    );
+    assert!(both_status.success(), "{both_raw}");
+    assert_eq!(get(&both_val, "ok"), Some(&Value::Bool(true)), "{both_raw}");
+    assert!(
+        both_raw.contains("leaf.rs") && both_raw.contains("top.rs"),
+        "{both_raw}"
+    );
+}
