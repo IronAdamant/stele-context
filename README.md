@@ -1,40 +1,83 @@
 # Stele Context
 
-**A local, persistent code index for AI coding agents, served over MCP.** One static binary, no dependencies, no network.
+**A fast, private, local memory for AI coding assistants.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89+-orange.svg)](https://www.rust-lang.org/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-green.svg)](https://github.com/IronAdamant/stele-context)
 [![CI](https://github.com/IronAdamant/stele-context/actions/workflows/rust.yml/badge.svg)](https://github.com/IronAdamant/stele-context/actions/workflows/rust.yml)
 
-## What it is
+---
 
-Stele indexes a project once and keeps that index on disk. An agent (Claude Code, Cursor, any MCP client) then asks it for what it needs instead of re-reading the tree every session:
+## Why Stele Context Exists (Plain-English Overview)
 
-- **Search**: keyword (BM25) by default, exact text or regex, and a hybrid rank when an agent has stored summaries or vectors.
-- **Symbols**: where a name is defined, who references it, what an edit would touch.
-- **Change detection**: size and mtime first, SHA-256 when they differ; `get_context` returns a diff when a cached file changed.
-- **Shared memory between agents and sessions**: annotations, document locks, notifications, search history, and summaries live in the project's `.stele-context/` store, so a second agent or tomorrow's session picks up where the first left off.
+### The problem
+Every time you start a new session with an AI coding assistant (like Claude Code, Cursor, or another MCP client), it starts with a blank slate. To answer a simple question — *"Where is login handled?"* or *"What breaks if we change this billing rule?"* — the AI burns time and context budget re-reading folders of files over and over, repeating searches that already failed yesterday, or missing files that a teammate edited ten minutes ago.
 
-Everything runs offline. Stele does not bundle a model and never calls one; Tier-2 summaries and vectors are supplied by the agent.
+### How Stele Context fixes it
+Stele Context reads your project once and keeps a compact, up-to-date map of it right on your computer. When an AI assistant needs to look something up, it asks Stele instead of scanning the entire codebase from scratch:
 
-## Install
+- **Instant answers without re-reading everything:** The AI can jump straight to where something is defined, see every place in the project that relies on it, and inspect only the changed lines when a file has been edited.
+- **Always current with your latest work:** Whenever a file changes or a teammate commits new code, Stele automatically refreshes its local index before answering — so the AI never gives confident answers based on yesterday's code.
+- **Shared memory across sessions and parallel assistants:** Handoff notes, file reservations, read history, and past search trails (including which leads were useful and which were dead ends) stay on disk. Tomorrow's session or a second AI assistant picks up right where the first left off.
+- **100% private and offline:** Everything runs locally as a single self-contained program with zero third-party packages, zero cloud accounts, and zero background network calls. It never bundles or calls an AI model of its own.
+
+### Everyday examples
+
+1. **Checking blast radius before an edit:** Before changing how invoices are taxed, your AI assistant asks Stele what depends on that logic. Instead of doing noisy text searches that hit comments and unrelated files, it gets the exact code paths, plus any scripts or docs that reference the same name.
+2. **Preventing wasted repeat work:** An assistant investigates a bug on Monday, discovers a dead-end search path, and records a brief handoff note. On Tuesday, a fresh session sees the warning automatically and skips the dead end instead of burning another 15 minutes retracing old steps.
+3. **Keeping multi-branch work clean:** When two assistants work on separate branches of the same project at once, Stele reuses the main project index and overlays only the handful of files that differ on each branch — keeping answers fast and accurate without clobbering shared files.
+4. **Zero clutter on repositories you just want to inspect:** Opening Stele on an untouched repository to look around leaves zero extra folders or lockfiles behind until you explicitly ask it to index the project.
+
+### Key benefits
+- **Lower token spend & faster answers:** Targeted lookups replace full-folder reads and repetitive grep loops.
+- **Higher accuracy:** Distinguishes real code definitions and references from plain comments, and refuses to answer from an empty or silently outdated index.
+- **Safe supply chain:** Built as a single Rust executable using only the standard library — zero external crates to audit or break.
+- **Seamless team handoffs:** Preserves what was read, searched, and annotated between sessions.
+
+*Looking to understand the architecture, MCP tool catalog, or CLI commands? Read the [Technical Reference](#technical-reference) below. Are you an AI coding agent working in or with this repository? Start with [AGENTS.md](AGENTS.md).*
+
+---
+
+## Technical Reference
+
+Stele Context (`v2.8.0`) is the **local code index, hybrid retrieval, symbol graph, and cross-session context cache** in the IronAdamant suite. It ships as a single static Rust binary (`stele-context` and `stele-context-mcp`) built with **zero third-party dependencies** (`[dependencies]`, `[dev-dependencies]`, and `[build-dependencies]` are all empty; `Cargo.lock` contains strictly 1 package), **zero network calls**, and **no bundled embedding model** (optional Tier-2 summaries and 128-dim vectors are supplied by the calling agent).
+
+> **For AI coding agents:** See [AGENTS.md](AGENTS.md) for the single-file operational contract, module map, invariants, schemas, and commands.
+
+### Architecture at a glance
+
+1. **Walk (`src/walk.rs`, `src/gitignore.rs`, `src/root.rs`).** Resolves the project root from the nearest `.git` or `.stele-context.toml` (falling back to `~/.stele-context/` with absolute paths). Respects `.gitignore`, skips dot-directories/build/vendor folders and Wikifier state files (`file_health.*`, `library.md`, `pending_updates.md`, `journal/`, `index.html`). All read-only `git` subprocesses pass `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0`.
+2. **Chunk (`src/chunk/`).** Splits code at definition boundaries and prose into token-budgeted passages, merging similar neighbors. Reads PDFs page-by-page and extracts metadata chunks for images, audio, and video (std-only `src/media/`).
+3. **Index (`src/engine/`, `src/symbols/`, `src/lang/`, `src/syntax/`, `src/search/`).** Builds 128-dim signatures, BM25 postings (`bm25.bin`), optional HNSW vector index (`src/search/hnsw.rs`), lossless per-language syntax scans, and cross-file symbol definitions/references/edges across Python, JS/TS, Go, Rust, Java, C#, Swift, and more.
+4. **Store (`src/store/`).** Native JSON + compact binary caches under `<project>/.stele-context/store/` (`snapshot.json`, `signatures.bin`, `bm25.bin`, `summary.json`, `job.json`). Cross-worktree locks live in `<git-common-dir>/stele-context/coordination.json`.
+5. **Serve (`src/mcp/`, `src/http_serve.rs`, `src/cli.rs`).** `serve-mcp` speaks newline-delimited JSON-RPC on stdio; `serve` exposes lite tools over local HTTP; CLI prints JSON by default (`--human` for readable text).
+
+`.stele-context.toml` keys (`chunk_size`, `max_chunk_size`, `skip_dirs`, `respect_gitignore`, `storage_dir`, ...) are listed in [MIGRATION.md](MIGRATION.md#configuration-keys).
+
+### Install
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/IronAdamant/stele-context/v2.8.0/scripts/install.sh | sh
 ```
 
-On Windows run `scripts/install.ps1`, or download `stele-context-<target>` from the [releases](https://github.com/IronAdamant/stele-context/releases). From source: `cargo build --release` (Rust 1.89+). The binaries are `stele-context` and `stele-context-mcp`.
+On Windows run `scripts/install.ps1`, or download `stele-context-<target>` from [GitHub Releases](https://github.com/IronAdamant/stele-context/releases). From source (Rust 1.89+):
 
-## Connect an MCP client
+```bash
+cargo build --release --locked
+```
 
-**Claude Code**:
+This produces `target/release/stele-context` and `target/release/stele-context-mcp`.
+
+### Connect an MCP client
+
+**Claude Code:**
 
 ```bash
 claude mcp add stele-context -- stele-context serve-mcp
 ```
 
-or in a settings file:
+**JSON settings (Cursor, Claude Desktop, Windsurf, Cline, etc.):**
 
 ```json
 {
@@ -66,7 +109,7 @@ Every MCP tool is in one group. `core` is always on; the others can be switched 
 | `messages` | get_notifications (standard/full) | CoordinationHub messages |
 | `kv` | save_kv_state, get_relevant_kv, rollback, prune_chunks, list_sessions (standard/full) | |
 
-The agent picks the groups for a project in its AGENTS.md (or GEMINI.md fallback when AGENTS.md is absent; see [Choosing groups](#choosing-groups)). An operator can override that in the client's `env` block:
+The agent picks the groups for a project in its `AGENTS.md` (or `GEMINI.md` fallback when `AGENTS.md` is absent; see [Choosing groups](#choosing-groups)). An operator can override that in the client's `env` block:
 
 ```json
 "env": { "STELE_DISABLE": "locks,notes" }
@@ -108,56 +151,27 @@ To keep only a few groups instead, list them: `stele: tools search, symbols` (`c
 
 Stele checks `AGENTS.md` (and `GEMINI.md` fallback) size and mtime on every request. When an edit changes the tool list it sends `notifications/tools/list_changed` and the client refetches the list; no restart. A line with an unknown name, or one that tries to switch off `core`, is ignored and reported as a warning in the `initialize` instructions and `doctor`. An env var beats the matching line: `STELE_TOOLS` replaces `stele: tools`, `STELE_DISABLE` replaces `stele: disable`.
 
-## An empty index, index jobs and `ready` (2.6)
+### What's new in v2.8.0 (Section 2 Evolution)
 
-Stele never answers a lookup from an empty index as if it were a real one. The first lookup on an index with no documents starts indexing the project's source folders (the top-level folders that hold a file git tracks with a programming-language extension; the whole project without git) and waits up to 10 seconds (`STELE_FIRST_INDEX_WAIT_SECONDS`). A small project is indexed by then and the lookup answers, with `index_built` saying so. On a large one the reply is an error:
+- **Zero-pollution startup & `.git/info/exclude` (`#153`):** Starting `serve-mcp` and running read-only calls (`doctor`, `find_definition`, `query`, `stats`, `detect_changes`, `get_search_history`, `document_lock status`, etc.) on an untouched git repository without `.stele-context.toml` creates zero `.stele-context/` files or lockfiles (lookups return `status: "not_indexed"` until explicit `index` or opt-in). Creating a repo-local `.stele-context/` store idempotently registers `.stele-context/` in `.git/info/exclude`.
+- **Read-only Git lock hygiene:** Every read-only `git` subprocess across `src/` routes through `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0` (`src/root.rs`), preventing `.git/index.lock` contention during parallel agent runs.
+- **Vocabulary-grounded query expansion (`#161`):** `query` (`src/engine/vocab.rs`) expands natural-language and split-identifier queries strictly against verified symbol identifiers already present in `snapshot.json` (`expanded_terms`, honoring `path_prefix`). Ungrounded queries never fabricate synonyms and return plain zero-matches.
+- **Persisted search trail outcomes (`#162`):** `get_search_history` accepts optional `pattern`, `outcome` (`useful_hub`, `dead_end`, `corrected`), and `note` to tag `State.search_log` rows in `snapshot.json`; `query` surfaces `prior_outcomes` and `trail_warning` so later scouts skip exhausted trails. CLI adds `search-history` and `session-reads`.
+- **Persisted session read provenance:** `get_context` with `session_id` persists `Session.reads` and `Session.read_meta` in `snapshot.json`, so `get_session_read_files` survives server restarts.
+- **Graph & vector accuracy:** `impact_radius` honors `direction` (`dependents`, `dependencies`, `both`; CLI `--direction`, failing closed on invalid values); `coupling(mode="co_consumers")` projects real shared downstream consumers over symbol edges (`shared_consumers`, `shared_consumer_count`, `jaccard`, `exclude_symbols`); `bulk_store_embeddings`, `store_embedding`, and HNSW enforce 128-dim finite vectors.
+- **`GEMINI.md` tool-group fallback:** `src/mcp/groups.rs` falls back to `GEMINI.md` when `AGENTS.md` is absent and live-reloads changes via `notifications/tools/list_changed`.
 
-```json
-{"error": "The index is being built (job index-4120-1: 373/1019 files, 10 s), so find_definition cannot answer yet; an answer now would miss files.",
- "status": "building", "job_id": "index-4120-1",
- "next": "job_status job_id=\"index-4120-1\" waits until it ends (call it once); then call find_definition again."}
-```
+### Core operational guarantees (2.5–2.7)
 
-While a build runs, every tool that reads the store answers that way at once. A lookup about a path the index does not cover says so and gives the `index` call for it; `get_context` on a file not yet indexed indexes it first. "Not found" only means "indexed, and not there", and its `guidance` says which folders were searched.
+- **Never answers from an empty index (`2.6`):** The first lookup on an opted-in empty index indexes source folders and waits up to 10 s (`STELE_FIRST_INDEX_WAIT_SECONDS`), or returns `isError` with `status: "building"`, `job_id`, and a `job_status` call to wait once (do not poll). `stele-context ready --json` reports `state` (`missing`, `empty`, `building`, `ready`, `damaged`) in milliseconds from `store/summary.json` and `store/job.json`.
+- **Never answers from a stale index in silence (`2.7`):** Before answering, read lookups compare `.git/HEAD` and indexed folders' mtime/size (one folder listing per folder, ~6 ms per 1,000 files on Windows) and refresh incrementally (`index_refreshed`), or fall back to a background job / explicit `index_behind` warning if refresh cannot complete.
+- **Fields and `named_in` (`2.5`):** `find_references` tracks Rust struct/enum fields (`field_access`, `struct_field`, `write: true`, `owner`), excludes `self_references` from `total`, and surfaces cross-language/doc/string mentions (`named_in` and CamelCase `named_in.variants`) on `find_references` and `impact_radius`.
+- **Git worktrees (`2.4`):** Pass `worktree_root` (CLI `--worktree` or env `STELE_WORKTREE_ROOT`) to query the main index plus an in-memory overlay of files that differ in that worktree without mutating main's store.
+- **Mem-Harness integration:** Under `MEM_HARNESS=1`, hints prefix tools with `MEM_HARNESS_TOOL_PREFIX`, omit standalone config advice, and never mention disabled tools.
 
-`index` is a job too. It blocks until it ends by default and returns the index result with `job_id`, `status`, a one-line `summary` and `progress`. Pass `waitSeconds` to return early; `job_status {"job_id": ..., "waitSeconds": ...}` then waits until the job ends (or, with `waitSeconds: 0`, reads its progress at once). Call it once; do not poll. A job stops at its time limit (`STELE_JOB_LIMIT_SECONDS`, default 6 hours) or when the server shuts down, and saves what it indexed, so the next `index` skips those files. `paths` defaults to the source folders.
+### Quickstart (MCP & CLI)
 
-`stele-context ready --json` prints one line and exits 0, run with the project as the working directory and the server's environment:
-
-```json
-{"tool":"stele","version":"2.8.0","ready":false,"state":"building","summary":"Index job index-4120-1 running: 340/1019 files, started 10 s ago.","fix":"job_status job_id=\"index-4120-1\""}
-```
-
-`state` is `missing`, `empty`, `building`, `ready` or `damaged` (2.6 also had `stale`; see below). An index behind HEAD is `ready`, and its summary says where it is and that the next lookup refreshes it: `"1019 documents, 23544 symbols, indexed 3 h ago at commit 4885a5da; HEAD is now c52b0047: the next lookup refreshes it."` In a linked git worktree without an index of its own, `ready` and `doctor` report the main checkout's index, which the lookups there use. It reads two small files beside the store (`store/summary.json`, `store/job.json`), never the snapshot, so it answers in milliseconds. Without `--json` it prints the state, the summary and the fix as text. The MCP `doctor` gives the same state, summary and fix in a few lines; `doctor full=true` is the whole report.
-
-## A lookup never answers from an index behind the project (2.7)
-
-Before `find_definition`, `find_references`, `impact_radius`, `coupling`, `search`, `search_text`, `agent_grep`, `query` or `map` answers (MCP and CLI), Stele compares the index with the project: git's HEAD (read from `.git`, git is not run) with the commit the index was built at, and each indexed file's size and mtime with the ones it was indexed with (one listing per folder; no file is opened). When nothing differs the lookup answers at once. When something does, the index is brought up to date first and the reply says so:
-
-```json
-"index_refreshed": "The index was behind HEAD (built at 4885a5da, HEAD is c52b0047); refreshed it in 140 ms (4 files indexed, 1 removed)."
-```
-
-- After a commit, checkout, rebase or branch switch (HEAD moved either way): the folders the index covers, incrementally (files whose size and mtime match are skipped, gone ones dropped, new ones added).
-- After uncommitted edits: the edited and deleted files, and the folders that hold new files of an indexed kind.
-- A refresh that does not finish within the lookup's wait (`STELE_FIRST_INDEX_WAIT_SECONDS`, 10 s) goes on as an index job, and the lookup answers `status: "building"` with `job_id` and `index_behind` (below) instead of answering from the old index.
-- A refresh that fails leaves the answer from the old index with `index_behind` first in the reply: `warning` (what is behind, why, and "do not take a missing result as proof"), `indexed_head`, `indexed_ago`, `head`, `commits_ahead_of_index` (from `git rev-list` when git is there), `files_changed` and `fix`. A "not found" `guidance` starts with the same warning.
-- The MCP server is long-lived; a commit in the middle of a session is seen by the next lookup.
-- In a worktree (`worktree_root`, `STELE_WORKTREE_ROOT`, or a server started in one) the overlay already re-checks every file on every call.
-- Not seen until the next commit or `index`: a new, uncommitted file in a folder that holds no indexed file yet.
-
-The check costs one read of `.git/HEAD` and one folder listing per folder with indexed files: about 6 ms on 1,000 indexed files and 55 ms on 10,000 (Windows 11, release build, measured on generated Rust projects). A `stat` per file instead cost 230 ms and 2.2 to 3.2 s there, because Windows opens each file. A CLI lookup does the check on a second thread while it loads the store, so on a current index it is no slower than 2.6.1's; an MCP lookup, whose store is already loaded, pays it before each answer (about 2.6 ms per 1,000 indexed files on Windows; see the 2.7.0 changelog).
-
-Behind Mem-Harness (`MEM_HARNESS=1`), hints name tools with `MEM_HARNESS_TOOL_PREFIX` (`stele_index`), standalone advice (an `mcp_config` block) is left out, and no hint names a tool the session has switched off.
-
-## Zero-pollution startup, grounded query expansion and graph accuracy (2.8)
-
-- **Deferred store creation & `.git/info/exclude`:** Starting `serve-mcp` and running read-only calls (`doctor`, `find_definition`, `query`, `stats`, `get_search_history`, `document_lock status`, etc.) on an untouched git repository without `.stele-context.toml` creates zero `.stele-context/` files or lockfiles. Calling `index` (or an explicit write) opts in, creates the store, and registers `.stele-context/` in `.git/info/exclude`. All read-only `git` subprocesses pass `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0`.
-- **Persisted session reads:** `get_context` with `session_id` persists `Session.reads` into `snapshot.json`, so `get_session_read_files` survives server restarts.
-- **Vocabulary-grounded query expansion & persisted search outcomes:** `query` expands terms strictly against verified symbol identifiers already present in `snapshot.json` (never hallucinated synonyms; ungrounded terms stay plain zero-matches). `get_search_history` accepts `outcome` (`useful_hub`, `dead_end`, `corrected`) and `note` to tag trails in `snapshot.json`, and `query` surfaces `prior_outcomes` / `trail_warning` so subsequent scouts skip exhausted trails.
-- **Graph & vector correctness:** `impact_radius` honors `direction` (`dependents`, `dependencies`, `both`); `coupling(mode="co_consumers")` projects real shared downstream consumers over symbol edges; `bulk_store_embeddings` and `store_embedding` enforce 128-dim finite vectors so mismatched dimensions fail cleanly instead of silently mis-scoring.
-
-## A short session
+**MCP session:**
 
 ```text
 doctor                                    -> ready or not, and the fix
@@ -169,75 +183,37 @@ annotations {"action": "create", "target": "src/auth.py", "target_type": "docume
              "content": "token refresh is racy; see issue 12", "tags": ["handoff"]}
 ```
 
-A second agent, or the next session, starts with `doctor`, then `annotations {"action": "get", "tags": ["handoff"]}`, `get_search_history`, and `detect_changes`. The same commands exist on the CLI:
+**CLI (JSON output by default; add `--human` for text):**
 
 ```bash
+stele-context ready --json
 stele-context index .
 stele-context query "how is auth checked"
 stele-context find-references check_token
+stele-context impact-radius check_token --direction both
+stele-context search-history --session-id s1 --pattern "auth" --outcome useful_hub
 stele-context detect
 ```
 
-CLI output is JSON (`--human` for text).
-
-## When to use Stele instead of grep
+### When to use Stele instead of grep
 
 | Question | Stele | Why it beats grep |
 |---|---|---|
-| Where is `X` defined? | `find_definition` | The definition rows only (fn, struct, trait, `macro_rules!`, const, `pub(crate) fn` ...) with the signature line, not every call site |
-| Who uses `X`? Is it dead? | `find_references` | Definition first, then every code line that calls, method-calls, imports or names `X`, comments and strings skipped, and a `referenced` / `unreferenced` verdict |
-| Where is field `x` read or written? | `find_references` | Rust struct and enum-variant fields are definitions (kind `field`, with `owner`). Each use is `field_access` (`.x`) or `struct_field` (`T { x }`), with `write: true` when the line assigns it, borrows it `&mut` or calls `push`, `insert`, `remove`, `retain` ... on it |
-| Which scripts and docs name `X`? | `find_references`, `impact_radius` | `named_in`: files of other languages (Python scripts, Markdown, TOML) and string literals that name `X`, as a count per file and the first lines. The compiler never sees these |
-| What breaks if `X` changes? | `impact_radius` | Follows the symbol graph across files, plus `named_in` |
-| Where is the `Game` trait? | `search` | The chunk that defines the names in the query comes first |
-| What is in this 3,000-line file? | `map path=<file>` | Every definition in it with `start` and `end` lines, so you read only the lines you need |
+| Where is `X` defined? | `find_definition` | Definition rows only (`fn`, `struct`, `trait`, `macro_rules!`, `const`, `pub(crate) fn`, ...) with signature line |
+| Who uses `X`? Is it dead? | `find_references` | Definition first, then code uses (comments/strings skipped), plus `referenced` / `unreferenced` verdict |
+| Where is field `x` read or written? | `find_references` | Rust struct/enum fields (`field_access`, `struct_field`, `write: true`, `owner`) |
+| Which scripts and docs name `X`? | `find_references`, `impact_radius` | `named_in`: other-language scripts, Markdown, TOML, and string literals the compiler never sees |
+| What breaks if `X` changes? | `impact_radius` | Follows symbol graph (`dependents` / `dependencies` / `both`) across files, plus `named_in` |
+| Where is the `Game` trait? | `search` | Chunk defining the queried names ranks first |
+| What is in this 3,000-line file? | `map path=<file>` | Every definition with `start` and `end` lines so you read only needed slices |
 
-Use grep for other text in strings and comments, and for files outside the index.
+### Coming from the Python 1.5 package
 
-### Fields and `named_in` (2.5)
+2.x is this Rust binary: same tools, same results, faster. The 1.x Python package still on PyPI is frozen, unsupported, and not part of this repository; do not install it. A 1.5 `stele_context.db` is copied into the native store on first open and left unmodified. [MIGRATION.md](MIGRATION.md) lists every difference.
 
-```text
-find_references {"symbol": "tasks"}                    -> definition, reads and writes, by owner
-find_references {"symbol": "id", "owner": "Task"}      -> only Task's field rows
-find_references {"symbol": "model_export"}             -> named_in: scripts/check_export.py:3, docs/tools.md:2
-```
+### Benchmarks
 
-- A field use has an `owner` only where the line names the type: `self.x` inside `impl T`, and `T { x }` or `Self { x }` in a literal or pattern. Stele does not infer types, so `other.x` is `name_only: true`; `fields.note` lists the types it may belong to. Fields a macro generates are not seen.
-- `total` counts the reference rows, one per line, not the definitions. A use inside the symbol's own definition (a recursive call, `Vec<Tree>` inside `struct Tree`) is under `self_references` and not counted; a symbol that only names itself is `unreferenced`, with a `self_note`. With more than one definition of the name, every use stays a reference.
-- For a field name, field rows and plain word matches (a local of the same name) are capped at 50; `fields.omitted` counts the rest, and `total` and the verdict count them all. `owner=T` keeps one type; `full=true` (CLI `--limit 0`) lists every row.
-- `named_in` matches the name as a word, and a snake_case name also in kebab-case (`--all-languages`). Lines already in the reply are left out. It is skipped, and says so, for names under 4 characters and for one plain word (`tasks`, `Index`); `named_in=true` scans anyway, `named_in=false` leaves it out. It never changes the verdict. An `unreferenced` symbol that `named_in` finds gets a `note`: a script or a dispatch by string may reach it.
-
-## Git worktrees
-
-When each agent works in its own worktree but the MCP server runs in the main checkout, pass `worktree_root` (the worktree's absolute path) to any read tool, or `--worktree PATH` on the CLI:
-
-```text
-find_references {"symbol": "game_frame", "worktree_root": "/repo/.claude/worktrees/lane-a"}
-```
-
-To set the worktree once for a session, start the server with `STELE_WORKTREE_ROOT=<absolute path>`; a call's own `worktree_root` still wins.
-
-Stele answers from the main index plus an in-memory overlay of the files that differ in that worktree: new and changed files are re-indexed, deleted ones vanish. Every call re-checks the tree by size and mtime (then the two checkouts' git indexes, then the content hash), so the answer is as current as grep, and nothing is written to the main index. The first call on a fresh worktree of a 1,600-file project takes under a second; later calls about 0.1 s. Replies add `"worktree"` and `"overlay_files"` (files that differ from main). A server started inside a worktree that has no index of its own does this by itself.
-
-A `worktree_root` inside the server's own directory (a server started in a parent folder, asked about a project below it) answers from the main index, which already holds those files. A git checkout outside a server directory that is not itself a git checkout has no main index to overlay; the error names the checkout to start the server in.
-
-## How it works
-
-1. **Walk.** The project root is the nearest directory with `.git` or `.stele-context.toml` (an empty file is enough). `.gitignore` files (the walked directory's, those below it, and inside a git checkout those above it up to the root), dot-directories and the usual build/vendor folders are skipped, and so are the state files Wikifier writes into a project (`file_health.*`, `library.md`, `pending_updates.md`, `journal/`, its `index.html` dashboard ...) unless named explicitly. With no marker, paths are stored as absolute paths and the store lives in `~/.stele-context/`.
-2. **Chunk.** Code is split at definitions and text into passages near `chunk_size` tokens; similar neighbours merge. PDFs are read page by page. Images, audio and video become metadata chunks.
-3. **Index.** Each chunk gets a 128-value signature, BM25 postings, and symbol rows (definitions and references for Python, JS/TS, Go, Rust, Java, C#, Swift and more), linked into a cross-file edge graph.
-4. **Store.** Everything is JSON under `<project>/.stele-context/store/` (`snapshot.json`, `signatures.bin`, `bm25.bin`). Cross-worktree locks live in `<git-common-dir>/stele-context/coordination.json`.
-5. **Serve.** `serve-mcp` speaks newline JSON-RPC on stdio; `serve` exposes the lite tools over local HTTP.
-
-`.stele-context.toml` keys (`chunk_size`, `max_chunk_size`, `skip_dirs`, `respect_gitignore`, `storage_dir`, ...) are listed in [MIGRATION.md](MIGRATION.md#configuration-keys).
-
-## Coming from the Python 1.5 package
-
-2.x is this Rust binary: same tools, same results, faster. The 1.x Python package still on PyPI is frozen, unsupported and not part of this repository; do not install it. A 1.5 `stele_context.db` is copied into the native store on first open and left unmodified. [MIGRATION.md](MIGRATION.md) lists every difference.
-
-## Benchmarks
-
-Recorded on Linux 6.12.94+ x86_64, 4 vCPU, rustc 1.99.1, release build, 5 runs, rich 13.9.4 (496 documents after image indexing). The floor column is the fixed speed floor in `bench/baseline/summary.json`: medians recorded once (4 Nov 2026, 8 vCPU host, from the 1.5.1 package) and never re-measured. Every Rust median is strictly below its floor. CI re-checks startup on Linux, macOS and Windows with `stele-bench floor --group b1 --check-floor`, and `stele-bench gate` fails a pull request that is slower than its base.
+Recorded on Linux 6.12.94+ x86_64, 4 vCPU, rustc 1.99.1, release build, 5 runs, rich 13.9.4 (496 documents after image indexing). The floor column is the fixed speed floor in `bench/baseline/summary.json` (recorded once, 4 Nov 2026, from 1.5.1, never re-measured). Every Rust median is strictly below its floor. CI enforces startup via `stele-bench floor --group b1 --check-floor` and PR latency via `stele-bench gate`.
 
 | Command | Rust median | Rust min-max | Peak RSS | Floor median |
 |---|---:|---:|---:|---:|
@@ -262,17 +238,25 @@ Recorded on Linux 6.12.94+ x86_64, 4 vCPU, rustc 1.99.1, release build, 5 runs, 
 | `cli enrichment-plan --json` | 62.4 ms | 62.0-68.9 | 69.7 MB | 137.7 ms |
 | `cli history --json` | 61.7 ms | 61.2-61.9 | 69.7 MB | 135.1 ms |
 
-## Development
+### Build, test & verification
 
 ```bash
 cargo fmt --check
-cargo test        # Rust only; no Python needed
-cargo build --release
+cargo test --locked                                         # Rust only; includes doc parity & zero-deps guards
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --release --locked
 ./target/release/stele-bench floor --binary ./target/release/stele-context --group b1 --runs 10 --check-floor
 ```
 
-`[dependencies]`, `[dev-dependencies]` and `[build-dependencies]` stay empty; `cargo_manifest_and_lock_are_std_only` enforces it. Nothing in the repository installs or starts Python; `tests/no_python_reference.rs` keeps it that way. See [CONTRIBUTING.md](CONTRIBUTING.md).
+`[dependencies]`, `[dev-dependencies]`, and `[build-dependencies]` stay empty (`cargo_manifest_and_lock_are_std_only`). Nothing in the repository installs or starts Python (`tests/no_python_reference.rs`).
 
-## License
+### Further documentation
+
+- **[AGENTS.md](AGENTS.md)** — Single-file agent guide (architecture map, hard invariants, Section 2 schemas, MCP/CLI contracts, gotchas)
+- [docs/architecture.md](docs/architecture.md) — Rust 2.x native store, search, symbol graph, and MCP internals
+- [docs/agent-workflow.md](docs/agent-workflow.md) & [docs/philosophy.md](docs/philosophy.md) — Tier 1 vs Tier 2 and agent workflows
+- [MIGRATION.md](MIGRATION.md), [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), [STABILITY.md](STABILITY.md)
+
+### License
 
 MIT. See [LICENSE](LICENSE).
