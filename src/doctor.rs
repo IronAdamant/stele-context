@@ -423,7 +423,7 @@ fn hnsw_span(storage: &Path, vectors: &[(String, Vec<f32>)]) -> f64 {
     }
     let mut graph = crate::search::Hnsw::new();
     for (index, (id, lanes)) in vectors.iter().enumerate() {
-        let vector = if !lanes.is_empty() {
+        let vector = if lanes.len() == crate::search::VECTOR_DIM {
             lanes.clone()
         } else if bytes.len() >= (index + 1) * 128 * 4 {
             let start = index * 128 * 4;

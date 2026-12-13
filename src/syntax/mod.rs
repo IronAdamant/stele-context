@@ -22,6 +22,10 @@ pub fn round_trip(extension: &str, source: &str) -> bool {
     parse(extension, source).render(source) == source
 }
 
+pub(crate) fn parse_extension(extension: &str, source: &str) -> Tree {
+    parse(extension, source)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -54,8 +58,4 @@ mod tests {
         }
         assert!(files > 400, "saw {files} corpus files");
     }
-}
-
-pub(crate) fn parse_extension(extension: &str, source: &str) -> Tree {
-    parse(extension, source)
 }

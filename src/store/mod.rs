@@ -117,6 +117,9 @@ pub struct Session {
     pub id: String,
     pub searches: Vec<String>,
     pub reads: Vec<String>,
+    /// Persisted `(document_path, chunk_ids, read_at)` entries backing
+    /// `get_session_read_files` across restarts (2.8 Bonus #9).
+    pub read_meta: Vec<(String, Vec<String>, f64)>,
     pub kv: Vec<(String, String)>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -136,6 +139,10 @@ pub struct SearchRow {
     pub files_with_matches: i64,
     /// Seconds since the epoch, fractional (1.5.2 `searched_at`).
     pub at: f64,
+    /// Optional persisted outcome tag (`useful_hub`, `dead_end`, `corrected`).
+    pub outcome: Option<String>,
+    /// Optional concise note attached to the outcome tag.
+    pub outcome_note: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -245,8 +252,9 @@ pub struct Store {
     pub state: State,
     /// Exclusive while held. A one-shot CLI holds it until it exits; a
     /// server holds it for one tool call at a time (`unlock` / `relock`),
-    /// so a second agent's server and the CLI are not shut out.
-    lock: File,
+    /// so a second agent's server and the CLI are not shut out. `None` for
+    /// in-memory / ephemeral stores, which create zero files on disk (#153).
+    lock: Option<File>,
     locked: bool,
     /// mtime and size of `snapshot.json` as this process last read or
     /// wrote it. A different stamp under the lock means another process
@@ -255,13 +263,25 @@ pub struct Store {
     /// Bumped whenever `state` is replaced or saved, so a worktree overlay
     /// built from this store knows when to rebuild (2.4).
     generation: u64,
-    /// A worktree overlay's store (2.4): held in memory only. `save` writes
-    /// nothing and the lock is never taken, so the base index on disk is
-    /// never touched by worktree data.
+    /// A worktree overlay's store (2.4) or a read-only uninitialized store
+    /// (2.8 #153): held in memory only. `save` writes nothing and no lock or
+    /// directory is created on disk.
     ephemeral: bool,
 }
 
 impl Store {
+    /// True when a native snapshot or legacy 1.5 SQLite store already exists
+    /// under `storage`. Never creates any file or directory (#153).
+    pub fn exists_on_disk(storage: &Path) -> bool {
+        storage.join("store").join("snapshot.json").is_file()
+            || storage.join("stele_context.db").is_file()
+    }
+
+    /// True when this store is purely in-memory and must not touch disk.
+    pub fn is_ephemeral(&self) -> bool {
+        self.ephemeral
+    }
+
     pub fn open(storage: &Path) -> Result<Store, String> {
         Self::open_beside(storage, |_| None::<()>).map(|(store, _)| store)
     }
@@ -282,6 +302,7 @@ impl Store {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&lock_path)
             .map_err(|err| format!("open lock: {err}"))?;
         lock.lock().map_err(|err| format!("lock store: {err}"))?;
@@ -299,7 +320,7 @@ impl Store {
             Store {
                 dir,
                 state,
-                lock,
+                lock: Some(lock),
                 locked: true,
                 stamp,
                 generation: 0,
@@ -309,27 +330,31 @@ impl Store {
         ))
     }
 
-    /// An in-memory store holding `state`, with its directory at
-    /// `storage/store` for the side files (BM25 cache, graph numbers).
+    /// An in-memory store holding `state` without creating any directories or
+    /// lockfiles on disk (#153).
     pub fn ephemeral(storage: &Path, state: State) -> Result<Store, String> {
-        let dir = storage.join("store");
-        fs::create_dir_all(&dir).map_err(|err| format!("create overlay store: {err}"))?;
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join("lock"))
-            .map_err(|err| format!("open overlay lock: {err}"))?;
         Ok(Store {
-            dir,
+            dir: storage.join("store"),
             state,
-            lock,
+            lock: None,
             locked: false,
             stamp: None,
             generation: 0,
             ephemeral: true,
         })
+    }
+
+    /// An empty read-only in-memory store for un-opted-in repos (#153).
+    pub fn memory(storage: &Path) -> Store {
+        Store {
+            dir: storage.join("store"),
+            state: State::default(),
+            lock: None,
+            locked: false,
+            stamp: None,
+            generation: 0,
+            ephemeral: true,
+        }
     }
 
     pub fn generation(&self) -> u64 {
@@ -342,7 +367,9 @@ impl Store {
             return;
         }
         if self.locked {
-            let _ = self.lock.unlock();
+            if let Some(lock) = &self.lock {
+                let _ = lock.unlock();
+            }
             self.locked = false;
         }
     }
@@ -354,9 +381,9 @@ impl Store {
             return Ok(false);
         }
         if !self.locked {
-            self.lock
-                .lock()
-                .map_err(|err| format!("lock store: {err}"))?;
+            if let Some(lock) = &self.lock {
+                lock.lock().map_err(|err| format!("lock store: {err}"))?;
+            }
             self.locked = true;
         }
         Ok(snapshot_stamp(&self.dir) != self.stamp)
@@ -372,6 +399,7 @@ impl Store {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&lock_path)
             .map_err(|err| format!("open lock: {err}"))?;
         lock.lock().map_err(|err| format!("lock store: {err}"))?;
@@ -381,7 +409,7 @@ impl Store {
         Ok(Store {
             dir,
             state,
-            lock,
+            lock: Some(lock),
             locked: true,
             stamp,
             generation: 0,
@@ -617,14 +645,21 @@ impl State {
                     self.search_log
                         .iter()
                         .map(|(session, row)| {
-                            Value::object(vec![
+                            let mut fields = vec![
                                 ("session_id", Value::string(session)),
                                 ("pattern", Value::string(&row.pattern)),
                                 ("tool", Value::string(&row.tool)),
                                 ("files_checked", Value::Int(row.files_checked)),
                                 ("files_with_matches", Value::Int(row.files_with_matches)),
                                 ("searched_at", Value::Float(row.at)),
-                            ])
+                            ];
+                            if let Some(outcome) = &row.outcome {
+                                fields.push(("outcome", Value::string(outcome)));
+                            }
+                            if let Some(note) = &row.outcome_note {
+                                fields.push(("outcome_note", Value::string(note)));
+                            }
+                            Value::object(fields)
                         })
                         .collect(),
                 ),
@@ -659,9 +694,11 @@ pub(crate) fn documents_in(text: &str) -> Option<Vec<Document>> {
 
 fn load_documents_only(path: &Path) -> Option<State> {
     let text = fs::read_to_string(path).ok()?;
-    let mut state = State::default();
-    state.documents = documents_in(&text)?;
-    state.memory_hint = text.contains("\"memory:");
+    let state = State {
+        documents: documents_in(&text)?,
+        memory_hint: text.contains("\"memory:"),
+        ..State::default()
+    };
     Some(state)
 }
 
@@ -733,11 +770,11 @@ fn read_sigs(path: &Path, count: usize) -> Vec<[f32; 128]> {
     for index in 0..count {
         let mut sig = [0f32; 128];
         let start = index * 128 * 4;
-        for lane in 0..128 {
+        for (lane, slot) in sig.iter_mut().enumerate() {
             let offset = start + lane * 4;
             let mut buf = [0u8; 4];
             buf.copy_from_slice(&bytes[offset..offset + 4]);
-            sig[lane] = f32::from_le_bytes(buf);
+            *slot = f32::from_le_bytes(buf);
         }
         out.push(sig);
     }
@@ -747,7 +784,7 @@ fn read_sigs(path: &Path, count: usize) -> Vec<[f32; 128]> {
 pub(crate) fn decode_hex_sig(hex: &str) -> [f32; 128] {
     let mut out = [0f32; 128];
     let bytes = hex.as_bytes();
-    for lane in 0..128 {
+    for (lane, out_lane) in out.iter_mut().enumerate() {
         let start = lane * 8;
         if start + 8 > bytes.len() {
             break;
@@ -757,7 +794,7 @@ pub(crate) fn decode_hex_sig(hex: &str) -> [f32; 128] {
             let offset = start + slot * 2;
             *pair = (nibble(bytes[offset]) << 4) | nibble(bytes[offset + 1]);
         }
-        out[lane] = f32::from_le_bytes(le);
+        *out_lane = f32::from_le_bytes(le);
     }
     out
 }
@@ -802,6 +839,8 @@ impl State {
             sigs: Vec::new(),
             search_log: array(value, "search_log")
                 .map(|item| {
+                    let outcome = string_field(item, "outcome");
+                    let outcome_note = string_field(item, "outcome_note");
                     (
                         string_field(item, "session_id"),
                         SearchRow {
@@ -814,6 +853,8 @@ impl State {
                                 Some(Value::Int(at)) => *at as f64,
                                 _ => 0.0,
                             },
+                            outcome: (!outcome.is_empty()).then_some(outcome),
+                            outcome_note: (!outcome_note.is_empty()).then_some(outcome_note),
                         },
                     )
                 })
@@ -1077,7 +1118,7 @@ impl Edge {
 
 impl Session {
     fn to_json(&self) -> Value {
-        Value::object(vec![
+        let mut fields = vec![
             ("id", Value::string(&self.id)),
             (
                 "searches",
@@ -1121,7 +1162,30 @@ impl Session {
                         .collect(),
                 ),
             ),
-        ])
+        ];
+        if !self.read_meta.is_empty() {
+            fields.push((
+                "read_meta",
+                Value::Array(
+                    self.read_meta
+                        .iter()
+                        .map(|(path, chunk_ids, read_at)| {
+                            Value::object(vec![
+                                ("document_path", Value::string(path)),
+                                (
+                                    "chunk_ids",
+                                    Value::Array(
+                                        chunk_ids.iter().cloned().map(Value::String).collect(),
+                                    ),
+                                ),
+                                ("read_at", Value::Float(*read_at)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ));
+        }
+        Value::object(fields)
     }
     fn from_json(value: &Value) -> Session {
         let kv_state: Vec<(String, i64, String)> = array(value, "kv_state")
@@ -1137,10 +1201,21 @@ impl Session {
             .iter()
             .map(|(chunk_id, turn, _)| (chunk_id.clone(), *turn, 1.0))
             .collect();
+        let read_meta = array(value, "read_meta")
+            .map(|item| {
+                (
+                    string_field(item, "document_path"),
+                    strings(item, "chunk_ids"),
+                    float_field(item, "read_at"),
+                )
+            })
+            .filter(|(path, _, _)| !path.is_empty())
+            .collect();
         Session {
             id: string_field(value, "id"),
             searches: strings(value, "searches"),
             reads: strings(value, "reads"),
+            read_meta,
             kv: array(value, "kv")
                 .map(|item| (string_field(item, "k"), string_field(item, "v")))
                 .collect(),

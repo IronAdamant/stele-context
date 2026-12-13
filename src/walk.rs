@@ -326,7 +326,7 @@ mod tests {
         fs::write(root.join("ignored.py"), "x\n").unwrap();
         fs::write(root.join("secrets").join("keys.txt"), "x\n").unwrap();
         fs::write(root.join(".hidden").join("no.py"), "x\n").unwrap();
-        let found = expand(&[root.clone()], true, &[]).unwrap();
+        let found = expand(std::slice::from_ref(&root), true, &[]).unwrap();
         assert!(found.iter().any(|path| path.ends_with("kept.py")));
         assert!(!found.iter().any(|path| path.contains("ignored.py")));
         assert!(!found.iter().any(|path| path.contains("secrets")));
@@ -361,7 +361,7 @@ mod tests {
                 .collect()
         };
         // From the checkout root: the nested pkg/.gitignore applies below pkg.
-        let found = names(expand(&[root.clone()], true, &[]).unwrap());
+        let found = names(expand(std::slice::from_ref(&root), true, &[]).unwrap());
         assert_eq!(
             found,
             vec![
@@ -403,7 +403,7 @@ mod tests {
         .unwrap();
         fs::write(root.join("main.py"), "x = 1\n").unwrap();
         fs::write(root.join("README.md"), "# readme\n").unwrap();
-        let found: Vec<String> = expand(&[root.clone()], true, &[])
+        let found: Vec<String> = expand(std::slice::from_ref(&root), true, &[])
             .unwrap()
             .into_iter()
             .map(|path| path.replace('\\', "/"))
@@ -418,7 +418,7 @@ mod tests {
             "<html><title>Shop</title></html>\n",
         )
         .unwrap();
-        let found = expand(&[root.clone()], true, &[]).unwrap();
+        let found = expand(std::slice::from_ref(&root), true, &[]).unwrap();
         assert!(found.iter().any(|path| path == "index.html"), "{found:?}");
         // Named explicitly, state is indexed.
         let named = expand(&[root.join("library.md"), root.join("journal")], true, &[]).unwrap();
@@ -426,7 +426,7 @@ mod tests {
         // Without Wikifier state, the names are ordinary files.
         fs::remove_file(root.join("file_health.json")).unwrap();
         fs::remove_file(root.join("map_paths.txt")).unwrap();
-        let found = expand(&[root.clone()], true, &[]).unwrap();
+        let found = expand(std::slice::from_ref(&root), true, &[]).unwrap();
         assert!(found.iter().any(|path| path == "library.md"), "{found:?}");
         let _ = fs::remove_dir_all(&root);
     }

@@ -1,4 +1,5 @@
 //! Document locks, the conflict log, and the cross-worktree coordination file.
+#![allow(clippy::items_after_test_module)]
 //!
 //! Python 1.5.2 stores the same facts in `coordination.db` (SQLite). This
 //! process keeps them in `<git-common-dir>/stele-context/coordination.json`
@@ -23,7 +24,14 @@ pub fn apply(
 ) -> Result<Value, String> {
     let stored = crate::walk::native_sep(path);
     let path = stored.as_str();
-    let mut shared = coordination_dir(cwd).and_then(|dir| Shared::load(&dir));
+    let read_only = matches!(action, "status" | "conflicts");
+    let mut shared = coordination_dir(cwd).and_then(|dir| {
+        if read_only {
+            Shared::load_readonly(&dir)
+        } else {
+            Shared::load(&dir)
+        }
+    });
     let outcome = match action {
         "acquire" => acquire(state, shared.as_mut(), path, agent, now, force),
         "refresh" => refresh(state, shared.as_mut(), path, agent, now),
@@ -34,8 +42,10 @@ pub fn apply(
         "reap" => Ok(reap(state, shared.as_mut(), now)),
         _ => Err(format!("unknown document_lock action '{action}'")),
     };
-    if let Some(shared) = shared.as_mut() {
-        shared.save();
+    if !read_only {
+        if let Some(shared) = shared.as_mut() {
+            shared.save();
+        }
     }
     outcome
 }
@@ -509,9 +519,22 @@ struct Shared {
 }
 
 impl Shared {
+    /// Load `coordination.json` only if it already exists on disk; creates
+    /// zero directories or files (#153).
+    fn load_readonly(dir: &Path) -> Option<Shared> {
+        let path = dir.join("coordination.json");
+        if !path.is_file() {
+            return None;
+        }
+        Self::parse_file(path)
+    }
+
     fn load(dir: &Path) -> Option<Shared> {
         fs::create_dir_all(dir).ok()?;
-        let path = dir.join("coordination.json");
+        Self::parse_file(dir.join("coordination.json"))
+    }
+
+    fn parse_file(path: PathBuf) -> Option<Shared> {
         let text = fs::read_to_string(&path).unwrap_or_else(|_| "{}".to_string());
         let value = json::parse(&text).unwrap_or(Value::object(vec![]));
         let locks = match field(&value, "locks") {

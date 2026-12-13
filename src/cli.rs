@@ -79,6 +79,9 @@ struct Parsed {
     depth: Option<usize>,
     significance: Option<f64>,
     mode: Option<String>,
+    direction: Option<String>,
+    outcome: Option<String>,
+    pattern: Option<String>,
     summary_mode: bool,
     all_languages: bool,
     /// 2.5 find-references `--owner TYPE` and `--named-in` / `--no-named-in`.
@@ -152,12 +155,65 @@ impl Parsed {
         } else {
             None
         };
+        // 2.8 (#153): avoid creating `.stele-context/store/lock` when a
+        // read-only CLI command or lookup runs on a repo with no store yet.
+        let lookup = LOOKUP_COMMANDS.contains(&command.as_str());
+        if auto_tree.is_none() && self.worktree.is_none() && command == "init" {
+            return match init_marker(&cwd) {
+                Ok(value) => {
+                    if self.human {
+                        Response::text(0, &crate::json::to_string(&value))
+                    } else {
+                        Response::success(&command, value)
+                    }
+                }
+                Err(message) => Response::failure(
+                    &command,
+                    EXIT_ERROR,
+                    ErrorBody::new("command_failed", message, "see the message"),
+                ),
+            };
+        }
+        let store_on_disk = Engine::has_store(&cwd, self.storage.as_deref());
+        if auto_tree.is_none() && !store_on_disk && lookup {
+            let project = crate::root::detect_project_root(&cwd).unwrap_or_else(|| cwd.clone());
+            let storage = Engine::storage_path_for(&cwd, self.storage.as_deref())
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| project.join(".stele-context").display().to_string());
+            let folders = crate::engine::progress::source_folders(&project);
+            return Response::failure(
+                &command,
+                EXIT_ERROR,
+                ErrorBody::new(
+                    "not_indexed",
+                    format!(
+                        "Nothing is indexed yet (store {storage}), so {command} cannot answer."
+                    ),
+                    format!("stele-context index {}", folders.join(" ")),
+                ),
+            );
+        }
+        let readonly_cli = match command.as_str() {
+            "stats" | "project-brief" | "enrichment-plan" | "history" | "session-reads"
+            | "get-context" | "get-annotations" => true,
+            "search-history" => self.outcome.is_none(),
+            "annotations" => matches!(self.action.as_deref().unwrap_or("get"), "get" | "search"),
+            "document-lock" => {
+                matches!(
+                    self.action.as_deref().unwrap_or("status"),
+                    "status" | "conflicts"
+                )
+            }
+            "clear" => !self.confirm,
+            _ => false,
+        };
         // 2.7: a lookup on the main index checks it against HEAD and the
         // files on disk while the store loads (`Engine::open_lookup`).
-        let lookup = LOOKUP_COMMANDS.contains(&command.as_str());
         let mut checked = None;
         let opened = if let Some((main, _)) = &auto_tree {
             Engine::open_from(main.clone(), None)
+        } else if !store_on_disk && readonly_cli {
+            Engine::open_memory(cwd, self.storage.as_deref())
         } else if command == "detect" || command == "index" {
             Engine::open_detect(cwd, self.storage.as_deref())
         } else if lookup && self.worktree.is_none() {
@@ -183,6 +239,9 @@ impl Parsed {
                 );
             }
         };
+        if !store_on_disk && !readonly_cli && auto_tree.is_none() {
+            crate::root::ensure_git_exclude(&engine.project_dir(), &engine.storage);
+        }
         // 2.6 (C2): a lookup on an empty index fails instead of answering
         // "nothing found"; "no definitions" only ever means "indexed, and
         // not there".
@@ -457,19 +516,36 @@ impl Parsed {
                     named_in: self.named_in,
                 },
             )),
-            "impact-radius" => Ok(engine.impact_radius_with(
+            "impact-radius" => Ok(engine.impact_radius_dir(
                 self.symbol.as_deref().unwrap_or(positional),
                 self.document.as_deref(),
                 self.chunk_id.as_deref(),
                 self.depth.unwrap_or(2),
                 self.summary_mode,
                 self.named_in,
+                self.direction.as_deref().unwrap_or("dependents"),
             )),
             "coupling" => Ok(engine.coupling_mode(
                 positional,
                 self.mode.as_deref().unwrap_or("edges"),
                 self.significance.unwrap_or(0.0),
             )),
+            "search-history" => {
+                let sid = self.session.as_deref().unwrap_or("default");
+                if let Some(outcome) = self.outcome.as_deref() {
+                    engine.tag_search_outcome(
+                        sid,
+                        self.pattern
+                            .as_deref()
+                            .or((!positional.is_empty()).then_some(positional)),
+                        outcome,
+                        self.note_body.as_deref(),
+                    )
+                } else {
+                    Ok(engine.search_history(sid))
+                }
+            }
+            "session-reads" => Ok(engine.read_files(self.session.as_deref().unwrap_or("default"))),
             "get-context" => engine.get_context(positional, self.session.as_deref()),
             "init" => init_marker(&engine.cwd),
             "annotate" => {
@@ -583,6 +659,9 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         depth: None,
         significance: None,
         mode: None,
+        direction: None,
+        outcome: None,
+        pattern: None,
         summary_mode: false,
         all_languages: false,
         owner: None,
@@ -720,6 +799,10 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                         parsed.ann_type = Some(value);
                     }
                 }
+                "--direction" => parsed.direction = Some(take_value(args, &mut index)?),
+                "--outcome" => parsed.outcome = Some(take_value(args, &mut index)?),
+                "--pattern" => parsed.pattern = Some(take_value(args, &mut index)?),
+                "--note" => parsed.note_body = Some(take_value(args, &mut index)?),
                 "--chunk-id" => parsed.chunk_id = Some(take_value(args, &mut index)?),
                 "--top-n" => {
                     parsed.top_n = Some(
@@ -879,7 +962,7 @@ mod tests {
     fn version_line_is_twenty_bytes() {
         let response = dispatch(&["--version".to_string()]);
         assert_eq!(response.code, 0);
-        assert_eq!(response.stdout, b"stele-context 2.7.0\n");
+        assert_eq!(response.stdout, b"stele-context 2.8.0\n");
         assert_eq!(response.stdout.len(), 20);
     }
 
@@ -891,7 +974,7 @@ mod tests {
         let value = json::parse(text.trim_end()).unwrap();
         let rendered = json::to_string(&value);
         assert!(rendered.contains("\"ok\":true"));
-        assert!(rendered.contains("\"version\":\"2.7.0\""));
+        assert!(rendered.contains("\"version\":\"2.8.0\""));
         assert!(rendered.contains("\"implementation\":\"rust\""));
         assert!(rendered.contains("No 2.0 store yet") || rendered.contains("native store"));
     }

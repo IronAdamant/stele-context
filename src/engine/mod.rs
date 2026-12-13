@@ -13,6 +13,7 @@ pub(crate) mod progress;
 mod python_mentions;
 mod query;
 mod references;
+mod vocab;
 
 pub use references::{RefOptions, FIELD_ROWS};
 
@@ -215,6 +216,74 @@ impl Engine {
         Self::finish(cwd, storage, loaded, false, root, false).map(|(engine, _)| engine)
     }
 
+    /// True when an on-disk store (`snapshot.json` or legacy `stele_context.db`)
+    /// already exists for `cwd` / `storage_flag`. Creates zero files (#153).
+    pub fn has_store(cwd: &Path, storage_flag: Option<&Path>) -> bool {
+        let root = detect_project_root(cwd);
+        let loaded = config::load(root.as_deref());
+        resolve_storage_dir(storage_flag, &loaded, root.as_deref())
+            .is_ok_and(|storage| Store::exists_on_disk(&storage))
+    }
+
+    /// True when this project already has a store on disk OR an explicit
+    /// `.stele-context.toml` opt-in marker (#153). Creates zero files.
+    pub fn is_opted_in(cwd: &Path, storage_flag: Option<&Path>) -> bool {
+        if Self::has_store(cwd, storage_flag) {
+            return true;
+        }
+        detect_project_root(cwd).is_some_and(|root| root.join(".stele-context.toml").is_file())
+    }
+
+    /// Resolve the storage path for `cwd` without touching the filesystem.
+    pub fn storage_path_for(cwd: &Path, storage_flag: Option<&Path>) -> Result<PathBuf, String> {
+        let root = detect_project_root(cwd);
+        let loaded = config::load(root.as_deref());
+        resolve_storage_dir(storage_flag, &loaded, root.as_deref())
+    }
+
+    /// Open a read-only in-memory engine backed by an empty [`Store::memory`],
+    /// creating zero files or directories on disk (#153).
+    pub fn open_memory(cwd: PathBuf, storage_flag: Option<&Path>) -> Result<Engine, String> {
+        let root = detect_project_root(&cwd);
+        let loaded = config::load(root.as_deref());
+        let storage = resolve_storage_dir(storage_flag, &loaded, root.as_deref())?;
+        let rooted = root.is_some();
+        let cwd = if rooted {
+            cwd
+        } else {
+            crate::root::resolved(&cwd)
+        };
+        Ok(Engine {
+            cwd,
+            storage: storage.clone(),
+            store: Store::memory(&storage),
+            bm25: Bm25::new(),
+            bm25_ready: true,
+            bm25_excluded: HashSet::new(),
+            hnsw: std::cell::RefCell::new(crate::search::Hnsw::new()),
+            hnsw_ready: std::cell::Cell::new(true),
+            graph_cache: std::cell::Cell::new(None),
+            chunk_size: loaded.chunk_size.unwrap_or(256).max(1) as usize,
+            max_chunk_size: loaded.max_chunk_size.unwrap_or(4096).max(1) as usize,
+            respect_gitignore: loaded.respect_gitignore.unwrap_or(true),
+            skip_dirs: loaded.skip_dirs.clone().unwrap_or_default(),
+            merge_threshold: loaded.merge_threshold.unwrap_or(0.7),
+            change_threshold: loaded.change_threshold.unwrap_or(0.85),
+            search_alpha: loaded.search_alpha.unwrap_or(0.42),
+            max_history_entries: loaded.max_history_entries.unwrap_or(1000),
+            documents_only: false,
+            rooted,
+            root_text: std::cell::OnceCell::new(),
+            server_agent: String::new(),
+            file_reads: Vec::new(),
+            operations: 0,
+            failures: 0,
+            overlay: false,
+            progress: None,
+            not_indexed: std::cell::RefCell::new(HashSet::new()),
+        })
+    }
+
     /// `look`: also look at HEAD and the indexed folders while the store
     /// loads (`fresh::look`); `Some` only when that ran over the documents
     /// the engine holds.
@@ -340,7 +409,8 @@ impl Engine {
         for sym in &self.store.state.symbols {
             positions.insert(sym.chunk_id.clone(), sym.chunk_index);
         }
-        let chunks: Vec<(String, String, String, Vec<(u32, u32)>)> = self
+        type RustChunk = (String, String, String, Vec<(u32, u32)>);
+        let chunks: Vec<RustChunk> = self
             .store
             .state
             .chunks
@@ -620,6 +690,9 @@ impl Engine {
         }
         if !indexed_rows.is_empty() || removed > 0 || force || (head_moved && stopped.is_none()) {
             self.rebuild_bm25();
+            if !self.overlay && !self.store.is_ephemeral() {
+                crate::root::ensure_git_exclude(&self.project_dir(), &self.storage);
+            }
             // 1.5.2 locks what the server indexed for its agent. With no git
             // directory there is no shared coordination file, so the locks
             // live in this store, where `stats` counts them.
@@ -703,6 +776,7 @@ impl Engine {
                 id: "default".to_string(),
                 searches: Vec::new(),
                 reads: Vec::new(),
+                read_meta: Vec::new(),
                 kv: Vec::new(),
                 created_at: now_us(),
                 updated_at: now_us(),
@@ -963,7 +1037,12 @@ impl Engine {
         self.drop_path(&rel);
         self.rebuild_bm25();
         if !self.overlay {
-            crate::locks::note_change(&self.cwd, &[rel.clone()], &self.server_agent, "removed");
+            crate::locks::note_change(
+                &self.cwd,
+                std::slice::from_ref(&rel),
+                &self.server_agent,
+                "removed",
+            );
         }
         self.store.save(
             "remove",
@@ -1748,7 +1827,11 @@ impl Engine {
     /// the call that fixes it, and the three lookups to start with.
     pub(crate) fn doctor_brief(&self) -> Value {
         let hints = crate::mcp::hints::Hints::current(&self.project_dir());
-        let ready = crate::readiness::of_engine(self, &hints);
+        let ready = if self.store.is_ephemeral() && !self.overlay {
+            crate::readiness::of_storage(&self.storage, &self.project_dir(), &hints)
+        } else {
+            crate::readiness::of_engine(self, &hints)
+        };
         let mut pairs = vec![
             ("version".to_string(), Value::string(crate::VERSION)),
             ("state".to_string(), Value::string(&ready.state)),
@@ -2130,7 +2213,9 @@ impl Engine {
             bm25.add(&chunk.id, &chunk.content);
         }
         *bm25_ready = true;
-        let _ = crate::search::save_bm25(bm25, &path, fingerprint);
+        if !store.is_ephemeral() {
+            let _ = crate::search::save_bm25(bm25, &path, fingerprint);
+        }
     }
 
     fn ensure_bm25(&mut self) {
@@ -2338,10 +2423,8 @@ fn truncate_detect(value: &mut Value, limit: usize) {
         return;
     }
     for (key, _) in &totals {
-        if let Some((_, item)) = pairs.iter_mut().find(|(name, _)| name == *key) {
-            if let Value::Array(rows) = item {
-                rows.truncate(limit);
-            }
+        if let Some((_, Value::Array(rows))) = pairs.iter_mut().find(|(name, _)| name == *key) {
+            rows.truncate(limit);
         }
     }
     let mut total_pairs = Vec::new();
@@ -2377,7 +2460,7 @@ fn collect(
             continue;
         }
         if input.is_dir() {
-            for rel in walk::expand(&[input.clone()], respect_gitignore, extra_skip)
+            for rel in walk::expand(std::slice::from_ref(&input), respect_gitignore, extra_skip)
                 .map_err(|err| err.to_string())?
             {
                 let abs = input.join(&rel);
@@ -2665,7 +2748,7 @@ impl Engine {
         let mut graph = crate::search::Hnsw::new();
         let rows = self.store.signature_rows();
         for (index, chunk) in self.store.state.chunks.iter().enumerate() {
-            let vector = if !chunk.embedding.is_empty() {
+            let vector = if chunk.embedding.len() == crate::search::VECTOR_DIM {
                 chunk.embedding.clone()
             } else if let Some(summary) = chunk.summary.as_deref() {
                 crate::chunk::signature(summary)
@@ -2673,10 +2756,7 @@ impl Engine {
                     .map(|value| *value as f32)
                     .collect()
             } else {
-                rows.get(index)
-                    .cloned()
-                    .unwrap_or_else(|| [0.0; 128])
-                    .to_vec()
+                rows.get(index).cloned().unwrap_or([0.0; 128]).to_vec()
             };
             graph.insert(&chunk.id, vector);
         }
@@ -2716,7 +2796,7 @@ impl Engine {
             graph.probe_span(),
         );
         drop(graph);
-        if cached {
+        if cached && !self.store.is_ephemeral() {
             let body = crate::json::to_string(&Value::object(vec![
                 ("fingerprint", Value::string(&fingerprint)),
                 ("max_level", Value::Int(stats.0)),
@@ -2756,7 +2836,7 @@ impl Engine {
             return;
         };
         let chunk = &self.store.state.chunks[index];
-        let vector = if !chunk.embedding.is_empty() {
+        let vector = if chunk.embedding.len() == crate::search::VECTOR_DIM {
             chunk.embedding.clone()
         } else {
             self.store

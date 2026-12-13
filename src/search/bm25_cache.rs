@@ -131,7 +131,7 @@ impl<'a> Cursor<'a> {
     fn string(&mut self) -> Option<String> {
         let len = self.u32()? as usize;
         let bytes = self.take(len)?;
-        Some(String::from_utf8(bytes.to_vec()).ok()?)
+        String::from_utf8(bytes.to_vec()).ok()
     }
 }
 

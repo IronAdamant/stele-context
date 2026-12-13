@@ -1,5 +1,6 @@
 //! JSON grammar. Whitespace is kept. A broken value becomes an ERROR node
 //! and parsing continues at the next structural character.
+#![allow(clippy::items_after_test_module)]
 
 use crate::lang::kind;
 use crate::syntax::cst::{Builder, Token, Tree};

@@ -21,7 +21,7 @@ Everything runs offline. Stele does not bundle a model and never calls one; Tier
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/IronAdamant/stele-context/v2.7.0/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/IronAdamant/stele-context/v2.8.0/scripts/install.sh | sh
 ```
 
 On Windows run `scripts/install.ps1`, or download `stele-context-<target>` from the [releases](https://github.com/IronAdamant/stele-context/releases). From source: `cargo build --release` (Rust 1.89+). The binaries are `stele-context` and `stele-context-mcp`.
@@ -48,7 +48,7 @@ or in a settings file:
 }
 ```
 
-Other clients use the same command. `lite` (the default) exposes 25 tools; `standard` adds sessions, history and bulk embeddings (43); `full` adds the 1.x singleton names (61). Every mode lists each tool with a one-line description and its arguments (types, required ones, allowed values): `tools/list` is 9,982 bytes in lite, 13,982 bytes in standard and 18,367 bytes in full (1.5.2: 26.3, 33.3 and 37.7 KB). Results that can run long come back compact (a definition is its signature and a short preview, `index` reports counts); `full=true` on those tools returns everything, see [MIGRATION.md](MIGRATION.md#deliberate-differences).
+Other clients use the same command. `lite` (the default) exposes 26 tools; `standard` adds sessions, history and bulk embeddings (44); `full` adds the 1.x singleton names (62). Every mode lists each tool with a one-line description and its arguments (types, required ones, allowed values): `tools/list` is 10,290 bytes in lite, 14,580 bytes in standard and 19,181 bytes in full (1.5.2: 26.3, 33.3 and 37.7 KB). Results that can run long come back compact (a definition is its signature and a short preview, `index` reports counts); `full=true` on those tools returns everything, see [MIGRATION.md](MIGRATION.md#deliberate-differences).
 
 ## Tool groups
 
@@ -66,7 +66,7 @@ Every MCP tool is in one group. `core` is always on; the others can be switched 
 | `messages` | get_notifications (standard/full) | CoordinationHub messages |
 | `kv` | save_kv_state, get_relevant_kv, rollback, prune_chunks, list_sessions (standard/full) | |
 
-The agent picks the groups for a project in its AGENTS.md (see [Choosing groups](#choosing-groups)). An operator can override that in the client's `env` block:
+The agent picks the groups for a project in its AGENTS.md (or GEMINI.md fallback when AGENTS.md is absent; see [Choosing groups](#choosing-groups)). An operator can override that in the client's `env` block:
 
 ```json
 "env": { "STELE_DISABLE": "locks,notes" }
@@ -79,11 +79,11 @@ The agent picks the groups for a project in its AGENTS.md (see [Choosing groups]
 - A hidden tool is absent from `tools/list`; calling it anyway returns `isError` with the line to change, e.g. `tool "document_lock" is disabled (group "locks") by STELE_DISABLE; remove "locks" from it to enable`.
 - `initialize` instructions (and `doctor`, when anything is hidden) carry one line with the groups that are on and off.
 
-`tools/list` size in 2.6 with everything on: lite 10,307 bytes (`job_status` and the `readOnlyHint` annotations added about 360). In 2.5, with everything on, then with `locks`, `notes` or `messages` off: lite 9,982 / 9,530 / 9,402 bytes (no `messages` in lite); standard 13,982 / 13,318 / 13,148 / 13,671; full 18,367 / 16,038 / 15,659 / 18,056. In 2.4 the everything-on sizes were 9,732, 13,732 and 18,117 bytes: the `worktree_root` arguments and the when-to-use descriptions added about 1.1 KB to each.
+`tools/list` size in 2.8 with everything on, then with `locks`, `notes`, `messages`, or `locks,notes,messages` off: lite 10,290 / 9,852 / 9,731 / 10,290 / 9,293 bytes (no `messages` in lite); standard 14,580 / 13,928 / 13,801 / 14,267 / 12,836 bytes; full 19,181 / 16,792 / 16,456 / 18,868 / 13,754 bytes.
 
 ## Choosing groups
 
-An agent sets Stele's groups for a project with `stele:` lines in the first `agent-tools` fenced block of the project's AGENTS.md (in the project root: the directory with `.git` or `.stele-context.toml`, else the server's working directory):
+An agent sets Stele's groups for a project with `stele:` lines in the first `agent-tools` fenced block of the project's `AGENTS.md` (or `GEMINI.md` fallback when `AGENTS.md` is absent, resolved in the project root: the directory with `.git` or `.stele-context.toml`, else the server's working directory):
 
 ````markdown
 ```agent-tools
@@ -106,7 +106,7 @@ Turn a group off when something else does its job:
 
 To keep only a few groups instead, list them: `stele: tools search, symbols` (`core` stays on). Lists take commas or spaces, and `#` starts a comment. Stele reads only its own lines, so other tools' lines can share the block.
 
-Stele checks the file's size and mtime on every request. When an edit changes the tool list it sends `notifications/tools/list_changed` and the client refetches the list; no restart. A line with an unknown name, or one that tries to switch off `core`, is ignored and reported as a warning in the `initialize` instructions and `doctor`. An env var beats the matching line: `STELE_TOOLS` replaces `stele: tools`, `STELE_DISABLE` replaces `stele: disable`.
+Stele checks `AGENTS.md` (and `GEMINI.md` fallback) size and mtime on every request. When an edit changes the tool list it sends `notifications/tools/list_changed` and the client refetches the list; no restart. A line with an unknown name, or one that tries to switch off `core`, is ignored and reported as a warning in the `initialize` instructions and `doctor`. An env var beats the matching line: `STELE_TOOLS` replaces `stele: tools`, `STELE_DISABLE` replaces `stele: disable`.
 
 ## An empty index, index jobs and `ready` (2.6)
 
@@ -125,7 +125,7 @@ While a build runs, every tool that reads the store answers that way at once. A 
 `stele-context ready --json` prints one line and exits 0, run with the project as the working directory and the server's environment:
 
 ```json
-{"tool":"stele","version":"2.7.0","ready":false,"state":"building","summary":"Index job index-4120-1 running: 340/1019 files, started 10 s ago.","fix":"job_status job_id=\"index-4120-1\""}
+{"tool":"stele","version":"2.8.0","ready":false,"state":"building","summary":"Index job index-4120-1 running: 340/1019 files, started 10 s ago.","fix":"job_status job_id=\"index-4120-1\""}
 ```
 
 `state` is `missing`, `empty`, `building`, `ready` or `damaged` (2.6 also had `stale`; see below). An index behind HEAD is `ready`, and its summary says where it is and that the next lookup refreshes it: `"1019 documents, 23544 symbols, indexed 3 h ago at commit 4885a5da; HEAD is now c52b0047: the next lookup refreshes it."` In a linked git worktree without an index of its own, `ready` and `doctor` report the main checkout's index, which the lookups there use. It reads two small files beside the store (`store/summary.json`, `store/job.json`), never the snapshot, so it answers in milliseconds. Without `--json` it prints the state, the summary and the fix as text. The MCP `doctor` gives the same state, summary and fix in a few lines; `doctor full=true` is the whole report.
@@ -149,6 +149,13 @@ Before `find_definition`, `find_references`, `impact_radius`, `coupling`, `searc
 The check costs one read of `.git/HEAD` and one folder listing per folder with indexed files: about 6 ms on 1,000 indexed files and 55 ms on 10,000 (Windows 11, release build, measured on generated Rust projects). A `stat` per file instead cost 230 ms and 2.2 to 3.2 s there, because Windows opens each file. A CLI lookup does the check on a second thread while it loads the store, so on a current index it is no slower than 2.6.1's; an MCP lookup, whose store is already loaded, pays it before each answer (about 2.6 ms per 1,000 indexed files on Windows; see the 2.7.0 changelog).
 
 Behind Mem-Harness (`MEM_HARNESS=1`), hints name tools with `MEM_HARNESS_TOOL_PREFIX` (`stele_index`), standalone advice (an `mcp_config` block) is left out, and no hint names a tool the session has switched off.
+
+## Zero-pollution startup, grounded query expansion and graph accuracy (2.8)
+
+- **Deferred store creation & `.git/info/exclude`:** Starting `serve-mcp` and running read-only calls (`doctor`, `find_definition`, `query`, `stats`, `get_search_history`, `document_lock status`, etc.) on an untouched git repository without `.stele-context.toml` creates zero `.stele-context/` files or lockfiles. Calling `index` (or an explicit write) opts in, creates the store, and registers `.stele-context/` in `.git/info/exclude`. All read-only `git` subprocesses pass `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0`.
+- **Persisted session reads:** `get_context` with `session_id` persists `Session.reads` into `snapshot.json`, so `get_session_read_files` survives server restarts.
+- **Vocabulary-grounded query expansion & persisted search outcomes:** `query` expands terms strictly against verified symbol identifiers already present in `snapshot.json` (never hallucinated synonyms; ungrounded terms stay plain zero-matches). `get_search_history` accepts `outcome` (`useful_hub`, `dead_end`, `corrected`) and `note` to tag trails in `snapshot.json`, and `query` surfaces `prior_outcomes` / `trail_warning` so subsequent scouts skip exhausted trails.
+- **Graph & vector correctness:** `impact_radius` honors `direction` (`dependents`, `dependencies`, `both`); `coupling(mode="co_consumers")` projects real shared downstream consumers over symbol edges; `bulk_store_embeddings` and `store_embedding` enforce 128-dim finite vectors so mismatched dimensions fail cleanly instead of silently mis-scoring.
 
 ## A short session
 

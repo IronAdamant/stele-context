@@ -58,19 +58,7 @@ pub(crate) fn lex(source: &str) -> Vec<Token> {
             if byte == b'\r' {
                 index += 1;
             }
-            if bytes.get(index) == Some(&b'\n') || (byte == b'\n') {
-                if byte == b'\n' || bytes.get(index) == Some(&b'\n') {
-                    if byte != b'\n' {
-                        // already consumed \r
-                    }
-                    if bytes.get(index) == Some(&b'\n') {
-                        index += 1;
-                    } else if byte == b'\n' {
-                        index += 1;
-                    }
-                }
-            }
-            if index == start {
+            if bytes.get(index) == Some(&b'\n') {
                 index += 1;
             }
             push(&mut tokens, kind::NEWLINE, start, index);

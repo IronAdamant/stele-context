@@ -421,8 +421,8 @@ fn bit_lengths(freq: &[u32], max_bits: u8) -> Vec<u8> {
             }
         }
         let mut sum = 0i32;
-        for bits in 1..=max_bits as usize {
-            sum = (sum + bl_count[bits] as i32) << 1;
+        for &count in bl_count.iter().take(max_bits as usize + 1).skip(1) {
+            sum = (sum + count as i32) << 1;
         }
         // Kraft: a complete tree of max_bits has sum == 1 << max_bits after the shifts.
         let target = 1i32 << max_bits;
@@ -456,54 +456,6 @@ fn bit_lengths(freq: &[u32], max_bits: u8) -> Vec<u8> {
 }
 
 fn rle_lengths(lens: &[u8]) -> Vec<(u8, u8)> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < lens.len() {
-        let value = lens[i];
-        let mut run = 1usize;
-        while i + run < lens.len() && lens[i + run] == value && run < 138 {
-            run += 1;
-        }
-        if value == 0 {
-            while run >= 11 {
-                let take = run.min(138);
-                out.push(((take - 11) as u8, 18));
-                run -= take;
-            }
-            while run >= 3 {
-                let take = run.min(10);
-                out.push(((take - 3) as u8, 17));
-                run -= take;
-            }
-            while run > 0 {
-                out.push((0, 0));
-                run -= 1;
-            }
-        } else {
-            out.push((0, value));
-            run -= 1;
-            while run >= 3 {
-                let take = run.min(6);
-                out.push(((take - 3) as u8, 16));
-                run -= take;
-            }
-            while run > 0 {
-                out.push((0, value));
-                run -= 1;
-            }
-        }
-        i += {
-            // recount consumed by walking out is messy; recompute from lens
-            0
-        };
-        // Restart scan from the unconsumed tail using an index that matches `run` consumption.
-        // The loop above consumed the whole run, so advance by the original run length.
-        // Recalculate: we already mutated `run` down to 0, so keep a copy.
-        let _ = i;
-        break;
-    }
-    // The break above is wrong. Re-do the scan cleanly.
-    let _ = out;
     rle_lengths_scan(lens)
 }
 

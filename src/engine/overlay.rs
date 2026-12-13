@@ -697,6 +697,9 @@ impl Slot {
             ("files", Value::Array(rows)),
         ]);
         let path = self.manifest_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
         let tmp = path.with_extension("json.tmp");
         if fs::write(&tmp, json::to_string(&body)).is_ok() {
             let _ = fs::rename(&tmp, &path);

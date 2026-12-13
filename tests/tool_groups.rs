@@ -456,3 +456,51 @@ fn report_tools_list_sizes() {
         println!("tools/list bytes {mode}: {}", row.join(" "));
     }
 }
+
+#[test]
+fn gemini_md_fallback_works_and_agents_md_wins_over_gemini_md() {
+    let project = Project::new(None);
+    std::fs::write(
+        project.dir.join("GEMINI.md"),
+        "# Gemini\n\n```agent-tools\nstele: disable locks, notes\n```\n",
+    )
+    .expect("write GEMINI.md");
+    let lock = call(
+        3,
+        "document_lock",
+        r#"{"action":"status","document_path":"a.py"}"#,
+    );
+    let (lines, _, code) = project.session(&[], &[INIT, LIST, &lock]);
+    assert_eq!(code, 0);
+    assert!(
+        lines[0].contains("(set by GEMINI.md stele: disable locks, notes)"),
+        "{}",
+        lines[0]
+    );
+    let names = listed(&lines[1]);
+    assert!(!has(&names, "document_lock"));
+    assert!(!has(&names, "annotations"));
+    assert!(has(&names, "query"));
+    assert!(
+        lines[2].contains(r#"by the \"stele: disable\" line in GEMINI.md"#),
+        "{}",
+        lines[2]
+    );
+
+    // Adding AGENTS.md overrides GEMINI.md on live refresh without restarting.
+    let mut live = Live::start(&project, &[]);
+    let _ = live.ask(1, INIT);
+    let before = live.ask(2, &list(2));
+    assert!(!has(&listed(&before[0]), "document_lock"));
+    std::fs::write(
+        project.dir.join("AGENTS.md"),
+        "```agent-tools\nstele: disable search\n```\n",
+    )
+    .expect("write AGENTS.md");
+    let after = live.ask(3, &list(3));
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert_eq!(after[0], CHANGED);
+    let names = listed(&after[1]);
+    assert!(has(&names, "document_lock"), "AGENTS.md replaced GEMINI.md");
+    assert!(!has(&names, "query"), "AGENTS.md disabled search");
+}

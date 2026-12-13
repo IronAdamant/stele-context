@@ -21,7 +21,7 @@ pub fn split_identifier(name: &str) -> Vec<String> {
         return Vec::new();
     }
     let mut words = Vec::new();
-    for part in name.split(|ch| ch == '_' || ch == '-') {
+    for part in name.split(['_', '-']) {
         if part.is_empty() {
             continue;
         }
@@ -108,7 +108,7 @@ fn measure(word: &str) -> usize {
     let mut pattern = String::new();
     for index in 0..word.len() {
         let mark = if is_vowel(word, index) { 'V' } else { 'C' };
-        if pattern.chars().last() != Some(mark) {
+        if !pattern.ends_with(mark) {
             pattern.push(mark);
         }
     }

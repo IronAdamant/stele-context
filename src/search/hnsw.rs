@@ -124,7 +124,22 @@ impl Hnsw {
         ((hi - lo) * 10_000.0).round() / 10_000.0
     }
 
+    /// Checked insert validating [`super::VECTOR_DIM`] (128) and finite lanes
+    /// (2.8 Bonus #8).
+    pub fn try_insert(&mut self, id: &str, vector: Vec<f32>) -> Result<(), String> {
+        super::validate_vector_f32(&vector)?;
+        self.insert_unchecked(id, vector);
+        Ok(())
+    }
+
     pub fn insert(&mut self, id: &str, vector: Vec<f32>) {
+        if super::validate_vector_f32(&vector).is_err() {
+            return;
+        }
+        self.insert_unchecked(id, vector);
+    }
+
+    fn insert_unchecked(&mut self, id: &str, vector: Vec<f32>) {
         if let Some(&index) = self.by_id.get(id) {
             self.nodes[index].vector = vector;
             return;
@@ -257,7 +272,17 @@ impl Hnsw {
         }
     }
 
+    /// Checked search validating [`super::VECTOR_DIM`] (128) and finite lanes
+    /// (2.8 Bonus #8).
+    pub fn try_search(&self, query: &[f32], k: usize) -> Result<Vec<(String, f64)>, String> {
+        super::validate_vector_f32(query)?;
+        Ok(self.search(query, k))
+    }
+
     fn search(&self, query: &[f32], k: usize) -> Vec<(String, f64)> {
+        if query.len() != super::VECTOR_DIM {
+            return Vec::new();
+        }
         let Some(mut current) = self.entry else {
             return Vec::new();
         };
@@ -395,6 +420,9 @@ fn link(list: &mut Vec<usize>, other: usize) {
 }
 
 fn distance(left: &[f32], right: &[f32]) -> f64 {
+    if left.len() != right.len() || left.is_empty() {
+        return 1.0;
+    }
     let mut dot = 0.0f64;
     for (a, b) in left.iter().zip(right) {
         dot += f64::from(*a) * f64::from(*b);
@@ -411,6 +439,9 @@ fn norm(values: &[f32]) -> f64 {
 }
 
 fn cosine(query: &[f32], vector: &[f32], query_norm: f64) -> f64 {
+    if query.len() != vector.len() || query.is_empty() {
+        return 0.0;
+    }
     let other = norm(vector);
     if query_norm == 0.0 || other == 0.0 {
         return 0.0;
@@ -480,5 +511,18 @@ mod tests {
         }
         assert!(large.avg_connections() > 0.0);
         assert!(started.elapsed().as_secs() < 20, "graph build is too slow");
+    }
+
+    #[test]
+    fn hnsw_rejects_mismatched_dimensions() {
+        let mut graph = Hnsw::new();
+        let err = graph.try_insert("bad", vec![1.0; 384]).unwrap_err();
+        assert!(
+            err.contains("dimension 384") && err.contains("128"),
+            "{err}"
+        );
+        assert!(graph.try_insert("ok", vector(1)).is_ok());
+        assert!(graph.try_search(&[0.1; 64], 5).is_err());
+        assert_eq!(graph.try_search(&[0.1; 128], 5).unwrap().len(), 1);
     }
 }

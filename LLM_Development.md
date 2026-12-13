@@ -10,6 +10,15 @@ Chronological record of development activity on Stele Context, maintained for LL
 - README `tools/list` sizes match the current lite, standard and full responses (9,982, 13,982 and 18,367 bytes with everything on).
 - `npm/stele-context/package.json` is `private`. No workflow publishes it. Install stays GitHub release binaries and `pip install stele-context` for 1.5.x.
 
+## 2026-12-14 - 2.8.0: grounded query expansion, graph/vector fixes, zero-pollution startup, doc parity
+
+- `src/engine/vocab.rs` & `src/store/mod.rs`: vocabulary-grounded query expansion strictly over verified `snapshot.json` symbols (`expanded_terms`, zero hallucinated synonyms) and persisted `SearchRow.outcome` (`useful_hub` / `dead_end` / `corrected`) + `outcome_note` exposed via `get_search_history` and surfaced on `query` (`prior_outcomes`, `trail_warning`).
+- `src/engine/query.rs` & `src/mcp/mod.rs`: `impact_radius` honors `direction` (`dependents` / `dependencies` / `both`); `coupling(mode="co_consumers")` projects real shared downstream consumers over `edges` with `exclude_symbols` support; `get_context` persists `Session.reads` + `Session.read_meta` backing `get_session_read_files` across restarts.
+- `src/search/mod.rs`, `src/search/hnsw.rs`, `src/engine/ops.rs`: strict 128-dim finite vector validation (`VECTOR_DIM = 128`) on `bulk_store_embeddings`, `store_embedding`, and HNSW insert/search.
+- `src/mcp/mod.rs`, `src/cli.rs`, `src/store/mod.rs`, `src/locks.rs`, `src/root.rs`: deferred on-disk store open on untouched repos (`serve-mcp` + read calls create zero `.stele-context/` or `.git/stele-context/` files/dirs until explicit write/opt-in), idempotent `.git/info/exclude` registration (`ensure_git_exclude`), and `--no-optional-locks` + `GIT_OPTIONAL_LOCKS=0` via `git_readonly()` on all read-only git calls.
+- `src/mcp/groups.rs`: dynamic `AGENTS.md` -> `GEMINI.md` fallback with accurate file labels and live `refresh()` support.
+- `README.md` & `docs/architecture.md`: updated live tool counts (`26/44/62`) and `tools/list` byte sizes (`10,290/14,580/19,181`), retired legacy 1.x Python/SQLite notes in `docs/architecture.md`, and added doc-parity + git-lock hygiene tests.
+
 ## 2026-12-11 - 2.7.0: no stale answer in silence
 
 - `src/engine/fresh.rs`: `Engine::drift` (HEAD against `indexed_head`; one `read_dir` per folder with indexed files, compared by size and mtime, new files of an indexed kind) and `Engine::refresh` (the indexed roots after a HEAD move, else the changed files and the folders with new ones; a `Progress` with the lookup's wait as its time limit). New files a walk leaves out (ignored) are remembered in `Engine::not_indexed` for the process.

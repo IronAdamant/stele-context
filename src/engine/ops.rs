@@ -413,16 +413,17 @@ impl Engine {
         ])
     }
 
-    /// 1.5.2 `bulk_store_embeddings`: an empty (or non-list) vector is
-    /// `"<id>: invalid vector"` and is not counted in `total`. Valid vectors
-    /// are L2-normalised (a zero vector stays zeros); ids with no chunk are
-    /// listed first in `errors`, then the invalid ones.
+    /// `bulk_store_embeddings`: validates each vector is finite and exactly
+    /// 128-dim (`crate::search::VECTOR_DIM`, 2.8 Bonus #8) so mismatched
+    /// dimensions fail cleanly instead of silently mis-scoring in HNSW/cosine.
+    /// Valid vectors are L2-normalised (a zero vector stays zeros); ids with
+    /// no chunk are listed first in `errors`, then the invalid ones.
     pub fn bulk_embeddings(&mut self, pairs: &[(String, Vec<f64>)]) -> Result<Value, String> {
         let mut invalid = Vec::new();
         let mut normalized: Vec<(&String, Vec<f32>)> = Vec::new();
         for (id, values) in pairs {
-            if values.is_empty() {
-                invalid.push(Value::string(format!("{id}: invalid vector")));
+            if let Err(reason) = crate::search::validate_vector_f64(values) {
+                invalid.push(Value::string(format!("{id}: {reason}")));
                 continue;
             }
             normalized.push((id, l2_normalize(values)));
@@ -440,15 +441,15 @@ impl Engine {
                 errors.push(Value::string((*id).clone()));
                 continue;
             };
-            // The agent signature: the graph and hybrid search use it, of any
-            // length, in place of the chunk's own signature.
             self.store.state.chunks[index].embedding = vector.clone();
             self.graph_replace(id);
             self.note_vector_replace();
             stored += 1;
         }
         errors.extend(invalid);
-        self.store.save("embeddings", &Value::Int(stored))?;
+        if stored > 0 {
+            self.store.save("embeddings", &Value::Int(stored))?;
+        }
         Ok(Value::object(vec![
             ("stored", Value::Int(stored)),
             ("errors", Value::Array(errors)),
@@ -565,8 +566,82 @@ impl Engine {
                 files_checked: checked,
                 files_with_matches: matched,
                 at: super::now_f64(),
+                outcome: None,
+                outcome_note: None,
             },
         ));
+    }
+
+    /// Tag a `State.search_log` entry with a persisted outcome (`useful_hub`,
+    /// `dead_end`, or `corrected`) so subsequent scouts skip exhausted trails
+    /// (2.8, PB-3 #162). Matches the most recent entry for `(session, pattern)`
+    /// (or the latest entry for `session` when `pattern` is omitted), or
+    /// records a new tagged entry when `pattern` has not been logged yet.
+    pub fn tag_search_outcome(
+        &mut self,
+        session: &str,
+        pattern: Option<&str>,
+        outcome: &str,
+        note: Option<&str>,
+    ) -> Result<Value, String> {
+        let outcome = outcome.trim();
+        if !super::vocab::is_valid_outcome(outcome) {
+            return Err(format!(
+                "invalid outcome '{outcome}'; expected one of: {}",
+                super::vocab::OUTCOMES.join(", ")
+            ));
+        }
+        let clean_note = note
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
+        let pattern_clean = pattern.map(str::trim).filter(|text| !text.is_empty());
+
+        let found_index = self.store.state.search_log.iter().rposition(|(sess, row)| {
+            sess == session
+                && match pattern_clean {
+                    Some(pat) => row.pattern.trim().eq_ignore_ascii_case(pat),
+                    None => true,
+                }
+        });
+
+        let tagged_pattern = if let Some(idx) = found_index {
+            let row = &mut self.store.state.search_log[idx].1;
+            row.outcome = Some(outcome.to_string());
+            row.outcome_note = clean_note.clone();
+            row.pattern.clone()
+        } else if let Some(pat) = pattern_clean {
+            self.store.state.search_log.push((
+                session.to_string(),
+                SearchRow {
+                    pattern: pat.to_string(),
+                    tool: "query".to_string(),
+                    files_checked: 0,
+                    files_with_matches: 0,
+                    at: super::now_f64(),
+                    outcome: Some(outcome.to_string()),
+                    outcome_note: clean_note.clone(),
+                },
+            ));
+            pat.to_string()
+        } else {
+            return Err(format!(
+                "no search_log entry for session '{session}'; provide pattern to record an outcome"
+            ));
+        };
+
+        self.store
+            .save("search_outcome", &Value::string(&tagged_pattern))?;
+        let mut fields = vec![
+            ("session_id".to_string(), Value::string(session)),
+            ("pattern".to_string(), Value::string(&tagged_pattern)),
+            ("outcome".to_string(), Value::string(outcome)),
+            ("updated".to_string(), Value::Bool(true)),
+        ];
+        if let Some(note) = clean_note {
+            fields.push(("outcome_note".to_string(), Value::string(note)));
+        }
+        Ok(Value::Object(fields))
     }
 
     pub fn store_paths(&self) -> Vec<String> {
@@ -699,6 +774,12 @@ impl Engine {
         if let Some(why) = selection.hidden(name) {
             return Err(selection.refusal(name, &why));
         }
+        if self.store.is_ephemeral() && !self.overlay && crate::mcp::LOOKUPS.contains(&name) {
+            return Err(
+                "No Stele index exists for this project yet; run index to opt in and build it."
+                    .to_string(),
+            );
+        }
         // `batch` calls the engine method directly: Python binds the
         // keywords, and the server does not inject its agent id.
         match crate::mcp::call_bound(self, name, params, false) {
@@ -747,7 +828,7 @@ impl Engine {
         let Some(root) = root else {
             return Vec::new();
         };
-        let output = std::process::Command::new("git")
+        let output = crate::root::git_readonly()
             .arg("-C")
             .arg(&root)
             .args(["status", "--porcelain", "-u"])
@@ -770,7 +851,7 @@ impl Engine {
             }
             let abs = root.join(path);
             if abs.is_file() {
-                paths.push(crate::walk::native_sep(&path));
+                paths.push(crate::walk::native_sep(path));
             }
         }
         if paths.is_empty() {

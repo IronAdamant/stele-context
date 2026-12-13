@@ -322,7 +322,7 @@ impl Engine {
     /// with `owner` only that type's rows stay. Returns the `fields` block.
     fn group_fields(
         &self,
-        defs: &mut Vec<Value>,
+        defs: &mut [Value],
         refs: &mut Vec<Value>,
         uses: &HashMap<(String, i64), Vec<RustUse>>,
         owner: Option<&str>,
@@ -432,6 +432,7 @@ impl Engine {
     /// else `mention`. With `whole_files` (a field name) a file is read
     /// whole from its chunks, so `self.name` finds the `impl` it is in;
     /// otherwise only the chunks that hold the name are read.
+    #[allow(clippy::type_complexity)]
     pub(super) fn rust_mentions(
         &self,
         name: &str,

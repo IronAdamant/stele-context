@@ -288,7 +288,12 @@ const SIGS: &[Sig] = &[
     Sig {
         tool: "get_search_history",
         var_kw: false,
-        params: &[("session_id", true, "string")],
+        params: &[
+            ("session_id", true, "string"),
+            ("pattern", false, "string"),
+            ("outcome", false, "string"),
+            ("note", false, "string"),
+        ],
     },
     Sig {
         tool: "get_session_read_files",
@@ -308,8 +313,6 @@ const SIGS: &[Sig] = &[
             ("document_path", false, "string"),
             // 2.2 (MIGRATION.md).
             ("full", false, "boolean"),
-            // 2.4: answer for this git worktree (base index + overlay).
-            ("worktree_root", false, "string"),
             // 2.4: answer for this git worktree (base index + overlay).
             ("worktree_root", false, "string"),
         ],
@@ -710,7 +713,7 @@ fn substitution_cost(a: u8, b: u8) -> usize {
     if a == b {
         return 0;
     }
-    if a.to_ascii_lowercase() == b.to_ascii_lowercase() {
+    if a.eq_ignore_ascii_case(&b) {
         CASE_COST
     } else {
         MOVE_COST

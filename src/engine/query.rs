@@ -101,16 +101,16 @@ impl Engine {
                 .map(|(index, chunk)| VectorDoc {
                     id: &chunk.id,
                     // 1.5.2's graph holds the agent signature when one was
-                    // written, else the chunk signature.
-                    values: if chunk.embedding.is_empty() {
+                    // written (and matches VECTOR_DIM), else the chunk signature.
+                    values: if chunk.embedding.len() == search::VECTOR_DIM {
+                        chunk.embedding.as_slice()
+                    } else {
                         self.store
                             .state
                             .sigs
                             .get(index)
                             .map(|sig| sig.as_slice())
                             .unwrap_or(&[])
-                    } else {
-                        chunk.embedding.as_slice()
                     },
                     tier2: chunk.has_tier2(),
                 })
@@ -326,7 +326,8 @@ impl Engine {
             }
             entry.1 = entry.1.max(rank);
         }
-        let mut ranked: Vec<(&str, (Vec<String>, i32, i32))> = found.into_iter().collect();
+        type RankedEntry<'a> = (&'a str, (Vec<String>, i32, i32));
+        let mut ranked: Vec<RankedEntry<'_>> = found.into_iter().collect();
         ranked.sort_by(|left, right| {
             (right.1)
                 .0
@@ -613,6 +614,7 @@ impl Engine {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn grep_full(
         &mut self,
         pattern: &str,
@@ -962,7 +964,57 @@ impl Engine {
             Some(p) if !p.is_empty() => path.starts_with(p),
             _ => true,
         };
-        for ident in py_query_identifiers(text).into_iter().take(3) {
+        // 2.8 (PB-3 #161): expand query strictly against verified symbol
+        // definitions already stored in snapshot.json (zero invented synonyms).
+        let expanded_terms = super::vocab::expand_query(&self.store.state, text, under, 5);
+        let prior = super::vocab::prior_outcomes(&self.store.state, text, session);
+        if results.len() < top_k && !expanded_terms.is_empty() {
+            let expanded_query = expanded_terms.join(" ");
+            let extra = self.search_ranked(
+                &expanded_query,
+                search_mode,
+                top_k,
+                prefix.as_deref(),
+                compact,
+                max_result_tokens,
+                max_result_tokens.is_some(),
+                definitions_first,
+                include_edges,
+            );
+            let extra_rows = match extra {
+                Value::Array(rows) => rows,
+                Value::Object(_) => match field_owned(&extra, "results") {
+                    Some(Value::Array(rows)) => rows,
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            };
+            for row in extra_rows {
+                let id = crate::store::string_field(&row, "chunk_id");
+                if id.is_empty() || !seen.insert(id) {
+                    continue;
+                }
+                let mut tagged = with_source(row, "semantic_search");
+                if let Value::Object(pairs) = &mut tagged {
+                    pairs.push(("expanded_from_vocab".to_string(), Value::Bool(true)));
+                }
+                results.push(tagged);
+            }
+        }
+        let mut graph_idents: Vec<(String, bool)> = py_query_identifiers(text)
+            .into_iter()
+            .take(3)
+            .map(|ident| (ident, false))
+            .collect();
+        for term in &expanded_terms {
+            if !graph_idents
+                .iter()
+                .any(|(existing, _)| existing.eq_ignore_ascii_case(term))
+            {
+                graph_idents.push((term.clone(), true));
+            }
+        }
+        for (ident, from_vocab) in graph_idents {
             let refs = self.find_references_with(
                 &ident,
                 &super::RefOptions {
@@ -986,13 +1038,17 @@ impl Engine {
                         continue;
                     };
                     let content: String = chunk.content.chars().take(300).collect();
-                    results.push(Value::object(vec![
-                        ("chunk_id", Value::string(&id)),
-                        ("document_path", Value::string(path)),
-                        ("content", Value::string(content)),
-                        ("source", Value::string("symbol_graph")),
-                        ("symbol", Value::string(&ident)),
-                    ]));
+                    let mut row_fields = vec![
+                        ("chunk_id".to_string(), Value::string(&id)),
+                        ("document_path".to_string(), Value::string(path)),
+                        ("content".to_string(), Value::string(content)),
+                        ("source".to_string(), Value::string("symbol_graph")),
+                        ("symbol".to_string(), Value::string(&ident)),
+                    ];
+                    if from_vocab {
+                        row_fields.push(("expanded_from_vocab".to_string(), Value::Bool(true)));
+                    }
+                    results.push(Value::Object(row_fields));
                 }
             }
         }
@@ -1045,6 +1101,10 @@ impl Engine {
         let opt = |value: Option<String>| value.map(Value::String).unwrap_or(Value::Null);
         let mut out = vec![
             ("query".to_string(), Value::string(text)),
+            (
+                "expanded_terms".to_string(),
+                Value::Array(expanded_terms.into_iter().map(Value::String).collect()),
+            ),
             ("results".to_string(), Value::Array(shown)),
             ("sources".to_string(), sources),
             (
@@ -1065,6 +1125,28 @@ impl Engine {
                 ]),
             ),
         ];
+        if !prior.is_empty() {
+            let dead_end_hit = prior.iter().find(|(is_dead, _)| *is_dead);
+            if let Some((_, row)) = dead_end_hit {
+                let note = crate::store::string_field(row, "note");
+                let warning = if note.is_empty() {
+                    format!(
+                        "Prior scout marked '{}' as dead_end; skip re-exploring unless code changed.",
+                        crate::store::string_field(row, "pattern")
+                    )
+                } else {
+                    format!(
+                        "Prior scout marked '{}' as dead_end ({note}); skip re-exploring unless code changed.",
+                        crate::store::string_field(row, "pattern")
+                    )
+                };
+                out.push(("trail_warning".to_string(), Value::string(warning)));
+            }
+            out.push((
+                "prior_outcomes".to_string(),
+                Value::Array(prior.into_iter().map(|(_, row)| row).collect()),
+            ));
+        }
         // 2.6: the next calls, named as this session names them and only
         // the ones it has.
         let sparse = total > 0 && total < 3.max(top_k / 2);
@@ -1131,7 +1213,7 @@ impl Engine {
     /// 1.5.2 `_git_working_tree_is_dirty`: `git status --porcelain` in the
     /// project root printed something.
     fn git_dirty(&self) -> bool {
-        std::process::Command::new("git")
+        crate::root::git_readonly()
             .args(["status", "--porcelain"])
             .current_dir(&self.cwd)
             .output()
@@ -1252,7 +1334,41 @@ impl Engine {
         summary_mode: bool,
         named_in: Option<bool>,
     ) -> Value {
-        let mut value = self.impact_core(symbol, document_path, chunk_id, depth, summary_mode);
+        self.impact_radius_dir(
+            symbol,
+            document_path,
+            chunk_id,
+            depth,
+            summary_mode,
+            named_in,
+            "dependents",
+        )
+    }
+
+    /// `impact_radius_with` plus `direction` (`"dependents"`, `"dependencies"`,
+    /// or `"both"`, 2.8 Bonus #6).
+    #[allow(clippy::too_many_arguments)]
+    pub fn impact_radius_dir(
+        &self,
+        symbol: &str,
+        document_path: Option<&str>,
+        chunk_id: Option<&str>,
+        depth: usize,
+        summary_mode: bool,
+        named_in: Option<bool>,
+        direction: &str,
+    ) -> Value {
+        let mut value = self.impact_core(
+            symbol,
+            document_path,
+            chunk_id,
+            depth,
+            summary_mode,
+            direction,
+        );
+        if crate::store::field_of(&value, "error").is_some() {
+            return value;
+        }
         let by_symbol = chunk_id.is_none_or(str::is_empty);
         if by_symbol {
             if let (Some(named), Value::Object(pairs)) =
@@ -1271,7 +1387,21 @@ impl Engine {
         chunk_id: Option<&str>,
         depth: usize,
         summary_mode: bool,
+        direction: &str,
     ) -> Value {
+        let direction = if direction.is_empty() {
+            "dependents"
+        } else {
+            direction
+        };
+        if !matches!(direction, "dependents" | "dependencies" | "both") {
+            return Value::object(vec![(
+                "error",
+                Value::string(format!(
+                    "invalid direction '{direction}'; expected 'dependents', 'dependencies', or 'both'"
+                )),
+            )]);
+        }
         let mut seeds: Vec<String> = Vec::new();
         let origin = if let Some(id) = chunk_id.filter(|id| !id.is_empty()) {
             seeds.push(id.to_string());
@@ -1306,12 +1436,15 @@ impl Engine {
         if seeds.is_empty() {
             return Value::object(vec![
                 ("origin", Value::string(origin)),
+                ("direction", Value::string(direction)),
                 ("max_depth", Value::Int(depth as i64)),
                 ("affected_chunks", Value::Int(0)),
                 ("affected_files", Value::Int(0)),
                 ("chunks", Value::Array(Vec::new())),
             ]);
         }
+        let follow_dependents = direction == "dependents" || direction == "both";
+        let follow_dependencies = direction == "dependencies" || direction == "both";
         let seed_set: HashSet<String> = seeds.iter().cloned().collect();
         let mut queue: VecDeque<(String, usize)> =
             seeds.into_iter().map(|id| (id, 0usize)).collect();
@@ -1324,8 +1457,11 @@ impl Engine {
             }
             if hop < depth {
                 for edge in &self.store.state.edges {
-                    if edge.target == id {
+                    if follow_dependents && edge.target == id {
                         queue.push_back((edge.source.clone(), hop + 1));
+                    }
+                    if follow_dependencies && edge.source == id {
+                        queue.push_back((edge.target.clone(), hop + 1));
                     }
                 }
             }
@@ -1361,6 +1497,7 @@ impl Engine {
             .sum();
         let mut out = vec![
             ("origin".to_string(), Value::string(origin)),
+            ("direction".to_string(), Value::string(direction)),
             ("max_depth".to_string(), Value::Int(depth as i64)),
             ("affected_chunks".to_string(), Value::Int(affected_chunks)),
             ("affected_files".to_string(), Value::Int(files.len() as i64)),
@@ -1392,9 +1529,28 @@ impl Engine {
     }
 
     pub fn coupling_mode(&self, path: &str, mode: &str, significance: f64) -> Value {
+        self.coupling_with_exclude(path, mode, significance, &[])
+    }
+
+    pub fn coupling_with_exclude(
+        &self,
+        path: &str,
+        mode: &str,
+        significance: f64,
+        exclude_symbols: &[String],
+    ) -> Value {
         let path = self.doc_path(path);
+        let mode = if mode.is_empty() { "edges" } else { mode };
         if mode == "co_consumers" {
-            return self.coupling_co_consumers(&path);
+            return self.coupling_co_consumers(&path, significance, exclude_symbols);
+        }
+        if mode != "edges" {
+            return Value::object(vec![(
+                "error",
+                Value::string(format!(
+                    "invalid coupling mode '{mode}'; expected 'edges' or 'co_consumers'"
+                )),
+            )]);
         }
         let mine: HashSet<&str> = self
             .store
@@ -1419,6 +1575,9 @@ impl Engine {
         let mut peers: HashMap<String, Peer> = HashMap::new();
         for edge in &self.store.state.edges {
             if significance > 0.0 && is_noise(&edge.name) {
+                continue;
+            }
+            if exclude_symbols.iter().any(|skip| skip == &edge.name) {
                 continue;
             }
             let (other_id, outgoing) = if mine.contains(edge.source.as_str()) {
@@ -1495,13 +1654,119 @@ impl Engine {
         Value::Object(out)
     }
 
-    fn coupling_co_consumers(&self, path: &str) -> Value {
-        Value::object(vec![
-            ("document_path", Value::string(path)),
-            ("mode", Value::string("co_consumers")),
-            ("coupled_files", Value::Array(Vec::new())),
-            ("total_coupled", Value::Int(0)),
-        ])
+    /// Co-consumer projection over `edges` (2.8 Bonus #7): finds other
+    /// provider files that share downstream dependents/importers with `path`.
+    /// Each edge `source -> target` means `source` consumes `target`, so two
+    /// files `path` and `other` are co-consumed when the same downstream
+    /// consumer file has cross-file edges into both.
+    fn coupling_co_consumers(
+        &self,
+        path: &str,
+        significance: f64,
+        exclude_symbols: &[String],
+    ) -> Value {
+        let chunk_to_path: HashMap<&str, &str> = self
+            .store
+            .state
+            .chunks
+            .iter()
+            .map(|chunk| (chunk.id.as_str(), chunk.path.as_str()))
+            .collect();
+        if !chunk_to_path.values().any(|candidate| *candidate == path) {
+            return Value::object(vec![
+                ("document_path", Value::string(path)),
+                ("mode", Value::string("co_consumers")),
+                ("consumers", Value::Array(Vec::new())),
+                ("coupled_files", Value::Array(Vec::new())),
+                ("total_coupled", Value::Int(0)),
+            ]);
+        }
+        // provider_path -> set of downstream consumer file paths.
+        let mut consumers_of: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for edge in &self.store.state.edges {
+            if significance > 0.0 && is_noise(&edge.name) {
+                continue;
+            }
+            if exclude_symbols.iter().any(|skip| skip == &edge.name) {
+                continue;
+            }
+            let Some(&src_path) = chunk_to_path.get(edge.source.as_str()) else {
+                continue;
+            };
+            let Some(&dst_path) = chunk_to_path.get(edge.target.as_str()) else {
+                continue;
+            };
+            if src_path == dst_path {
+                continue;
+            }
+            consumers_of.entry(dst_path).or_default().insert(src_path);
+        }
+        let Some(mine) = consumers_of.get(path) else {
+            return Value::object(vec![
+                ("document_path", Value::string(path)),
+                ("mode", Value::string("co_consumers")),
+                ("consumers", Value::Array(Vec::new())),
+                ("coupled_files", Value::Array(Vec::new())),
+                ("total_coupled", Value::Int(0)),
+            ]);
+        };
+        let mut my_consumers: Vec<&str> = mine.iter().copied().collect();
+        my_consumers.sort_unstable();
+        let mut peers: Vec<(usize, f64, &str, Vec<&str>)> = Vec::new();
+        for (&other, other_consumers) in &consumers_of {
+            if other == path {
+                continue;
+            }
+            let mut shared: Vec<&str> = mine.intersection(other_consumers).copied().collect();
+            if shared.is_empty() {
+                continue;
+            }
+            shared.sort_unstable();
+            let union_len = mine.len() + other_consumers.len() - shared.len();
+            let jaccard =
+                ((shared.len() as f64 / union_len.max(1) as f64) * 10_000.0).round() / 10_000.0;
+            peers.push((shared.len(), jaccard, other, shared));
+        }
+        peers.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then_with(|| right.1.total_cmp(&left.1))
+                .then_with(|| left.2.cmp(right.2))
+        });
+        let rows: Vec<Value> = peers
+            .into_iter()
+            .map(|(count, jaccard, other, shared)| {
+                Value::object(vec![
+                    ("path", Value::string(other)),
+                    (
+                        "shared_consumers",
+                        Value::Array(shared.into_iter().map(Value::string).collect()),
+                    ),
+                    ("shared_consumer_count", Value::Int(count as i64)),
+                    ("jaccard", Value::Float(jaccard)),
+                    ("direction", Value::string("co_consumed")),
+                ])
+            })
+            .collect();
+        let total = rows.len() as i64;
+        let mut out = vec![
+            ("document_path".to_string(), Value::string(path)),
+            ("mode".to_string(), Value::string("co_consumers")),
+            (
+                "consumers".to_string(),
+                Value::Array(my_consumers.into_iter().map(Value::string).collect()),
+            ),
+            ("coupled_files".to_string(), Value::Array(rows)),
+            ("total_coupled".to_string(), Value::Int(total)),
+        ];
+        if significance > 0.0 {
+            out.push((
+                "significance_threshold".to_string(),
+                Value::Float(significance),
+            ));
+        }
+        Value::Object(out)
     }
 
     /// 1.5.2 `_chunk_for_line`: the chunk whose line span holds `line`,
@@ -1648,7 +1913,7 @@ impl Engine {
                 changed.push(Value::Object(entry));
             }
         }
-        if session.is_some() {
+        if session.is_some() && (!unchanged.is_empty() || !changed.is_empty()) {
             self.store.save("read", &Value::string("context"))?;
         }
         Ok(Value::object(vec![
@@ -1985,25 +2250,50 @@ impl Engine {
     }
 
     /// 1.5.2 `get_search_history`: one row per recorded agent_grep or
-    /// search_text call, oldest first.
+    /// search_text call, oldest first. Passing `"*"` or `"all"` returns rows
+    /// across sessions so scouts can inspect prior `useful_hub` / `dead_end`
+    /// outcomes (2.8, PB-3 #162).
     pub fn search_history(&self, session: &str) -> Value {
+        let all_sessions = session == "*" || session == "all";
+        let mut useful_hub = 0i64;
+        let mut dead_end = 0i64;
+        let mut corrected = 0i64;
         let mut rows: Vec<Value> = self
             .store
             .state
             .search_log
             .iter()
-            .filter(|(id, _)| id == session)
-            .map(|(_, row)| {
-                Value::object(vec![
-                    ("pattern", Value::string(&row.pattern)),
-                    ("tool", Value::string(&row.tool)),
-                    ("files_checked", Value::Int(row.files_checked)),
-                    ("files_with_matches", Value::Int(row.files_with_matches)),
-                    ("searched_at", Value::Float(row.at)),
-                ])
+            .filter(|(id, _)| all_sessions || id == session)
+            .map(|(id, row)| {
+                let mut fields = vec![
+                    ("pattern".to_string(), Value::string(&row.pattern)),
+                    ("tool".to_string(), Value::string(&row.tool)),
+                    ("files_checked".to_string(), Value::Int(row.files_checked)),
+                    (
+                        "files_with_matches".to_string(),
+                        Value::Int(row.files_with_matches),
+                    ),
+                    ("searched_at".to_string(), Value::Float(row.at)),
+                ];
+                if all_sessions {
+                    fields.insert(0, ("session_id".to_string(), Value::string(id)));
+                }
+                if let Some(outcome) = row.outcome.as_deref() {
+                    match outcome {
+                        "useful_hub" => useful_hub += 1,
+                        "dead_end" => dead_end += 1,
+                        "corrected" => corrected += 1,
+                        _ => {}
+                    }
+                    fields.push(("outcome".to_string(), Value::string(outcome)));
+                }
+                if let Some(note) = row.outcome_note.as_deref() {
+                    fields.push(("outcome_note".to_string(), Value::string(note)));
+                }
+                Value::Object(fields)
             })
             .collect();
-        if rows.is_empty() {
+        if rows.is_empty() && !all_sessions {
             // Snapshots written before 2.1.0 kept the patterns on the session.
             if let Some(item) = self
                 .store
@@ -2019,30 +2309,89 @@ impl Engine {
                     .collect();
             }
         }
-        Value::object(vec![
-            ("session_id", Value::string(session)),
-            ("searches", Value::Array(rows)),
-        ])
+        let mut out = vec![
+            ("session_id".to_string(), Value::string(session)),
+            ("searches".to_string(), Value::Array(rows)),
+        ];
+        if useful_hub + dead_end + corrected > 0 {
+            out.push((
+                "outcomes".to_string(),
+                Value::object(vec![
+                    ("useful_hub", Value::Int(useful_hub)),
+                    ("dead_end", Value::Int(dead_end)),
+                    ("corrected", Value::Int(corrected)),
+                ]),
+            ));
+        }
+        Value::Object(out)
     }
 
+    /// Persisted files read in `session` via `get_context`, backed by
+    /// `Session.reads` / `Session.read_meta` in `snapshot.json` (2.8 Bonus #9)
+    /// so reads survive restarts and cross-process calls.
     pub fn read_files(&self, session: &str) -> Value {
-        let mut rows: Vec<_> = self
-            .file_reads
+        let mut combined: Vec<(String, Vec<String>, f64)> = Vec::new();
+        if let Some(item) = self
+            .store
+            .state
+            .sessions
             .iter()
-            .filter(|row| row.0 == session)
-            .collect();
-        rows.reverse();
+            .find(|item| item.id == session)
+        {
+            for (path, chunks, at) in &item.read_meta {
+                combined.push((path.clone(), chunks.clone(), *at));
+            }
+            // Backwards compatibility for snapshots that only recorded `reads`.
+            let fallback_at = super::session_time(item.updated_at);
+            for path in &item.reads {
+                if combined.iter().any(|row| row.0 == *path) {
+                    continue;
+                }
+                let chunks: Vec<String> = self
+                    .store
+                    .state
+                    .chunks
+                    .iter()
+                    .filter(|chunk| chunk.path == *path)
+                    .map(|chunk| chunk.id.clone())
+                    .collect();
+                combined.push((path.clone(), chunks, fallback_at));
+            }
+        }
+        // Merge any in-memory reads not yet persisted in `Session`.
+        for row in &self.file_reads {
+            if row.0 == session && !combined.iter().any(|have| have.0 == row.1) {
+                combined.push((row.1.clone(), row.2.clone(), row.3));
+            }
+        }
+        combined.reverse();
         Value::Array(
-            rows.into_iter()
-                .map(|row| {
+            combined
+                .into_iter()
+                .map(|(path, chunk_ids, read_at)| {
+                    let max_stale = self
+                        .store
+                        .state
+                        .chunks
+                        .iter()
+                        .filter(|chunk| chunk.path == path)
+                        .map(|chunk| chunk.staleness)
+                        .fold(0.0_f64, f64::max);
                     Value::object(vec![
-                        ("document_path", Value::string(&row.1)),
+                        ("document_path", Value::string(&path)),
                         (
                             "chunk_ids",
-                            Value::Array(row.2.iter().cloned().map(Value::String).collect()),
+                            Value::Array(chunk_ids.into_iter().map(Value::String).collect()),
                         ),
-                        ("read_at", Value::Float(row.3)),
-                        ("staleness_score", Value::Null),
+                        ("read_at", Value::Float(read_at)),
+                        (
+                            "staleness_score",
+                            if max_stale > 0.0 {
+                                Value::Float(max_stale)
+                            } else {
+                                Value::Null
+                            },
+                        ),
                     ])
                 })
                 .collect(),
@@ -2316,13 +2665,6 @@ impl Engine {
     }
 
     fn note_read(&mut self, session: &str, path: &str) {
-        if self
-            .file_reads
-            .iter()
-            .any(|row| row.0 == session && row.1 == path)
-        {
-            return;
-        }
         let chunks: Vec<String> = self
             .store
             .state
@@ -2331,12 +2673,29 @@ impl Engine {
             .filter(|chunk| chunk.path == path)
             .map(|chunk| chunk.id.clone())
             .collect();
-        self.file_reads.push((
-            session.to_string(),
-            path.to_string(),
-            chunks,
-            super::now_f64(),
-        ));
+        let now = super::now_f64();
+        if let Some(existing) = self
+            .file_reads
+            .iter_mut()
+            .find(|row| row.0 == session && row.1 == path)
+        {
+            existing.2 = chunks.clone();
+            existing.3 = now;
+        } else {
+            self.file_reads
+                .push((session.to_string(), path.to_string(), chunks.clone(), now));
+        }
+        let slot = self.session_mut(session);
+        if !slot.reads.iter().any(|existing| existing == path) {
+            slot.reads.push(path.to_string());
+        }
+        if let Some(meta) = slot.read_meta.iter_mut().find(|row| row.0 == path) {
+            meta.1 = chunks;
+            meta.2 = now;
+        } else {
+            slot.read_meta.push((path.to_string(), chunks, now));
+        }
+        slot.updated_at = super::now_us();
     }
 
     fn session_mut(&mut self, id: &str) -> &mut Session {
@@ -2345,6 +2704,7 @@ impl Engine {
                 id: id.to_string(),
                 searches: Vec::new(),
                 reads: Vec::new(),
+                read_meta: Vec::new(),
                 kv: Vec::new(),
                 created_at: super::now_us(),
                 updated_at: super::now_us(),
@@ -3033,11 +3393,9 @@ fn unified(cached: &str, new_lines: &[&str]) -> Vec<String> {
     out
 }
 
-fn grouped_opcodes<'a>(
-    a: &[&'a str],
-    b: &[&'a str],
-    context: usize,
-) -> Vec<Vec<(&'static str, usize, usize, usize, usize)>> {
+type DiffOpcode = (&'static str, usize, usize, usize, usize);
+
+fn grouped_opcodes<'a>(a: &[&'a str], b: &[&'a str], context: usize) -> Vec<Vec<DiffOpcode>> {
     let mut codes = opcodes(a, b);
     if codes.is_empty() {
         return Vec::new();
@@ -3154,9 +3512,9 @@ fn longest_match<'a>(
     let mut best_j = blo;
     let mut best = 0usize;
     let mut j2len: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-    for i in alo..ahi {
+    for (i, line) in a.iter().enumerate().take(ahi).skip(alo) {
         let mut next: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-        if let Some(hits) = index.get(a[i]) {
+        if let Some(hits) = index.get(*line) {
             for &j in hits {
                 let k = j
                     .checked_sub(1)

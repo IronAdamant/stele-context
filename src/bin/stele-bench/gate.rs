@@ -336,6 +336,8 @@ fn prepare(repo: &Path, sha: &str, dest: &Path) -> Result<(), String> {
 
 fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
+        .arg("--no-optional-locks")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .args(args)
         .current_dir(repo)
         .output()
@@ -488,6 +490,8 @@ impl Drop for Cleanup {
     fn drop(&mut self) {
         for dir in &self.worktrees {
             let _ = Command::new("git")
+                .arg("--no-optional-locks")
+                .env("GIT_OPTIONAL_LOCKS", "0")
                 .args(["worktree", "remove", "--force"])
                 .arg(dir)
                 .current_dir(&self.repo)

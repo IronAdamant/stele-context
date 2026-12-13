@@ -131,7 +131,7 @@ mod tests {
             let len = (state as usize) % 8;
             let old_end = (start + len).min(source.len());
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let insert = if state % 3 == 0 { "x" } else { "" };
+            let insert = if state.is_multiple_of(3) { "x" } else { "" };
             let edit = Edit {
                 start,
                 old_end,

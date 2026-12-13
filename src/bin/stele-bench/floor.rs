@@ -238,8 +238,8 @@ pub(crate) fn run(args: FloorArgs) -> Result<i32, String> {
     for spec in &selected {
         let mut samples = Vec::new();
         for _ in 0..args.runs {
-            if args.storage_dir.is_some() && spec.fresh_store {
-                reset_store(args.storage_dir.as_ref().unwrap())?;
+            if let Some(dir) = args.storage_dir.as_ref().filter(|_| spec.fresh_store) {
+                reset_store(dir)?;
             }
             let mut argv = vec![args.binary.display().to_string()];
             if let Some(dir) = &args.storage_dir {

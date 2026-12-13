@@ -37,10 +37,10 @@ Cold-start ritual (all on **MCP lite** by default):
 - **Locks.** `index` marks the files it touched with an index-time lock (`"auto": true` in `status`). It never blocks `document_lock acquire`, yours or another agent's; an explicit lock does block other agents until it is released or expires.
 - **`agent_grep` / `search_text`** for exhaustive or regex proof. Both accept **`session_id`** — they auto-index files with matches and record search history, so **`get_search_history`** tells you what you already searched. Both also accept **`working_tree=true`** to auto-index modified/untracked files before searching.
 - **`search`** for exploration; use **`compact`**, **`max_result_tokens**`, or **`return_response_meta`** to cap context. Also supports **`working_tree=true`**. Results now include **`source`** (`hnsw`, `bm25`, `symbol_boost`) and **`tier2_present`** so you can see why a result ranked where it did.
-- **`query`** supports **`working_tree=true**`, surfaces sub-search errors in `errors`, and applies smart defaults (auto `working_tree`, auto `path_prefix` on large projects).
-- **`impact_radius`** / **`coupling`** — use `significance_threshold > 0` to filter out blast-radius and coupling noise from common stdlib/generic symbols (e.g. `push`, `has`, `addEdge`). `impact_radius` also accepts `symbol` to analyze dynamic/runtime symbols without on-disk files, and `direction` (`dependents`/`dependencies`/`both`). For base classes with high fan-in, `impact_radius` now hybridizes symbol-edge traversal with raw reference lookups and falls back to `file_dependencies` so it no longer returns zero affected chunks.
-- **`coupling(..., mode="co_consumers")`** detects files co-imported by the same consumers — useful for finding hidden refactoring clusters.
-- **`get_context`** returns **trust** hints (mtime vs index, staleness) and optional **`agent_notes`** per chunk. Pass **`session_id`** to record which files were fully read — check **`get_session_read_files`** to avoid re-fetching.
+- **`query`** supports **`working_tree=true`**, vocabulary-grounded symbol expansion against verified identifiers in `snapshot.json` (`expanded_terms`, zero hallucinated synonyms), prior search outcome surfacing (`prior_outcomes` / `trail_warning`), sub-search error reporting in `errors`, and smart defaults (auto `working_tree`, auto `path_prefix` on large projects). Tag search trails via `get_search_history` (`outcome`: `useful_hub` / `dead_end` / `corrected`, optional `note`) so later scouts skip exhausted trails.
+- **`impact_radius`** / **`coupling`** — `impact_radius` honors `direction` (`dependents`, `dependencies`, `both`) across symbol edges and accepts `symbol`, `document_path`, or `chunk_id`. `coupling` supports `mode="edges"` and `mode="co_consumers"` (real shared downstream consumer projection over symbol edges, plus `exclude_symbols`).
+- **`get_context`** returns **trust** hints (mtime vs index, staleness) and optional **`agent_notes`** per chunk. Pass **`session_id`** to persist read provenance in `snapshot.json` (`Session.reads`) so **`get_session_read_files`** survives server restarts.
+- **Zero-pollution startup (2.8):** `serve-mcp` and read-only lookups on an untouched git repo without `.stele-context.toml` create zero `.stele-context/` files or lockfiles until explicit `index` (or opt-in), and auto-register `.stele-context/` in `.git/info/exclude`. All read-only `git` calls pass `--no-optional-locks`.
 
 ## Tier 2 and chunk notes
 
@@ -76,7 +76,7 @@ Cold-start ritual: `doctor` → `query` (with `session_id`) → `agent_grep` / `
 
 ## Choosing groups
 
-An agent sets Stele's groups for a project with `stele:` lines in the first `agent-tools` fenced block of the project's AGENTS.md (in the project root: the directory with `.git` or `.stele-context.toml`, else the server's working directory):
+An agent sets Stele's groups for a project with `stele:` lines in the first `agent-tools` fenced block of the project's `AGENTS.md` (or `GEMINI.md` fallback when `AGENTS.md` is absent, resolved in the project root: the directory with `.git` or `.stele-context.toml`, else the server's working directory):
 
 ````markdown
 ```agent-tools
@@ -99,7 +99,7 @@ Groups: `core` (always on: doctor, map, get_context, ...), `index`, `search`, `s
 
 To keep only a few groups instead, list them: `stele: tools search, symbols` (`core` stays on). Lists take commas or spaces, and `#` starts a comment. Stele reads only its own lines, so other tools' lines can share the block.
 
-Stele checks the file's size and mtime on every request. When an edit changes the tool list it sends `notifications/tools/list_changed` and the client refetches the list; no restart. A line with an unknown name, or one that tries to switch off `core`, is ignored and reported as a warning in the `initialize` instructions and `doctor`. An env var beats the matching line: `STELE_TOOLS` replaces `stele: tools`, `STELE_DISABLE` replaces `stele: disable`.
+Stele checks `AGENTS.md` (and `GEMINI.md` fallback) size and mtime on every request. When an edit changes the tool list it sends `notifications/tools/list_changed` and the client refetches the list; no restart. A line with an unknown name, or one that tries to switch off `core`, is ignored and reported as a warning in the `initialize` instructions and `doctor`. An env var beats the matching line: `STELE_TOOLS` replaces `stele: tools`, `STELE_DISABLE` replaces `stele: disable`.
 
 ## CLI ↔ MCP name map
 

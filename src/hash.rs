@@ -42,7 +42,7 @@ pub fn sha256(message: &[u8]) -> [u8; 32] {
     }
     let bits = (message.len() as u64).saturating_mul(8);
     data.extend_from_slice(&bits.to_be_bytes());
-    for block in data.chunks_exact(64) {
+    for block in data.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
@@ -116,7 +116,7 @@ pub fn md5(message: &[u8]) -> [u8; 16] {
     }
     let bits = (message.len() as u64).saturating_mul(8);
     data.extend_from_slice(&bits.to_le_bytes());
-    for block in data.chunks_exact(64) {
+    for block in data.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
         for i in 0..16 {
             m[i] = u32::from_le_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());

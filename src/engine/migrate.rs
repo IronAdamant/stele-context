@@ -176,6 +176,7 @@ fn read_db(db: &Path, cwd: &Path) -> Result<State, String> {
             id: sql_text(&row, "session_id"),
             searches: Vec::new(),
             reads: Vec::new(),
+            read_meta: Vec::new(),
             kv: Vec::new(),
             created_at: unix_us(sql_number(&row, "created_at")),
             updated_at: unix_us(sql_number(&row, "last_updated")),

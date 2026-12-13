@@ -225,19 +225,12 @@ pub(super) fn extra(content: &str, base: &[Hit]) -> Vec<Hit> {
         }
         if token.ident {
             if let Some((name, kind)) = definition_at(&tokens, index) {
-                define(
-                    &name.text,
-                    kind,
-                    name.line,
-                    None,
-                    &mut out,
-                    &mut defined_now,
-                );
+                define(name.text, kind, name.line, None, &mut out, &mut defined_now);
                 // 2.5: the named fields of a struct, union or enum variant.
                 if matches!(token.text, "struct" | "union" | "enum") {
                     for (field, owner) in fields_of(&tokens, index) {
                         define(
-                            &field.text,
+                            field.text,
                             "field",
                             field.line,
                             Some(owner),
@@ -251,7 +244,7 @@ pub(super) fn extra(content: &str, base: &[Hit]) -> Vec<Hit> {
         if token.ident && token.text == "macro_rules" && text(index + 1) == Some("!") {
             if let Some(name) = tokens.get(index + 2).filter(|name| name.ident) {
                 define(
-                    &name.text,
+                    name.text,
                     "macro",
                     name.line,
                     None,
@@ -267,7 +260,7 @@ pub(super) fn extra(content: &str, base: &[Hit]) -> Vec<Hit> {
             && matches!(text(index + 2), Some("(" | "[" | "{"))
             && !STD_MACROS.contains(&token.text)
         {
-            emit(&token.text, "macro", token.line, &mut out);
+            emit(token.text, "macro", token.line, &mut out);
             index += 2;
             continue;
         }
@@ -293,14 +286,14 @@ pub(super) fn extra(content: &str, base: &[Hit]) -> Vec<Hit> {
                 text(at) == Some("(") || (text(at) == Some("::") && text(at + 1) == Some("<"));
             for (position, segment) in segments.iter().enumerate() {
                 let after_type = position.checked_sub(1).is_some_and(|before| {
-                    capitalised(&segments[before].text) || segments[before].text == "Self"
+                    capitalised(segments[before].text) || segments[before].text == "Self"
                 });
                 let item_of_module = position == last && position > 0 && !after_type;
-                if item_of_module || capitalised(&segment.text) {
-                    emit(&segment.text, "path", segment.line, &mut out);
+                if item_of_module || capitalised(segment.text) {
+                    emit(segment.text, "path", segment.line, &mut out);
                 } else if position == last && called && !KEYWORDS.contains(&segment.text) {
                     let kind = if after_type { "method_call" } else { "call" };
-                    emit(&segment.text, kind, segment.line, &mut out);
+                    emit(segment.text, kind, segment.line, &mut out);
                 }
             }
             index = at;
@@ -310,7 +303,7 @@ pub(super) fn extra(content: &str, base: &[Hit]) -> Vec<Hit> {
             || (text(index + 1) == Some("::") && text(index + 2) == Some("<"));
         if token.ident
             && called
-            && !capitalised(&token.text)
+            && !capitalised(token.text)
             && !KEYWORDS.contains(&token.text)
             && !index
                 .checked_sub(1)
@@ -325,7 +318,7 @@ pub(super) fn extra(content: &str, base: &[Hit]) -> Vec<Hit> {
             } else {
                 "call"
             };
-            emit(&token.text, kind, token.line, &mut out);
+            emit(token.text, kind, token.line, &mut out);
             index += 1;
             continue;
         }
@@ -333,24 +326,24 @@ pub(super) fn extra(content: &str, base: &[Hit]) -> Vec<Hit> {
         // struct literal or pattern is a `struct_field`.
         if token.ident && !KEYWORDS.contains(&token.text) {
             if field_after_dot(&tokens, index) {
-                emit(&token.text, "field_access", token.line, &mut out);
+                emit(token.text, "field_access", token.line, &mut out);
                 index += 1;
                 continue;
             }
             if !defined_now.contains(&(token.text.to_string(), token.line))
                 && literal_field(&tokens, &enclosing, index).is_some()
             {
-                emit(&token.text, "struct_field", token.line, &mut out);
+                emit(token.text, "struct_field", token.line, &mut out);
                 index += 1;
                 continue;
             }
         }
         if token.ident
-            && capitalised(&token.text)
+            && capitalised(token.text)
             && !defined_now.contains(&(token.text.to_string(), token.line))
             && !after_dot
         {
-            emit(&token.text, "type", token.line, &mut out);
+            emit(token.text, "type", token.line, &mut out);
         }
         index += 1;
     }
@@ -552,7 +545,7 @@ fn field_after_dot(tokens: &[Token], index: usize) -> bool {
 /// the written path's last type (`Index`, `Self`, `Shape::Circle`).
 fn literal_field(tokens: &[Token], enclosing: &[Option<usize>], index: usize) -> Option<String> {
     let token = &tokens[index];
-    if !token.ident || capitalised(&token.text) || index == 0 {
+    if !token.ident || capitalised(token.text) || index == 0 {
         return None;
     }
     if !matches!(tokens[index - 1].text, "{" | ",") {
@@ -576,7 +569,7 @@ fn literal_field(tokens: &[Token], enclosing: &[Option<usize>], index: usize) ->
 fn literal_type(tokens: &[Token], open: usize) -> Option<String> {
     let mut at = open.checked_sub(1)?;
     let last = &tokens[at];
-    if !last.ident || !(capitalised(&last.text) || last.text == "Self") {
+    if !last.ident || !(capitalised(last.text) || last.text == "Self") {
         return None;
     }
     let mut segments = vec![last.text];
@@ -643,7 +636,7 @@ fn impl_header(tokens: &[Token], index: usize) -> Option<(usize, String)> {
         match token.text {
             "<" => angle += 1,
             ">" if tokens[at - 1].text != "-" => angle -= 1,
-            _ if angle <= 0 && token.ident && capitalised(&token.text) => {
+            _ if angle <= 0 && token.ident && capitalised(token.text) => {
                 owner = Some(token.text.to_string())
             }
             _ => {}
@@ -837,7 +830,7 @@ fn use_tree(tokens: &[Token], start: usize, found: &mut dyn FnMut(&str, u32)) ->
                     .checked_sub(1)
                     .is_some_and(|before| tokens[before].text == "as");
                 if next != Some("::") && !alias {
-                    found(&token.text, token.line);
+                    found(token.text, token.line);
                 }
             }
             _ => {}

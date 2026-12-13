@@ -1,3 +1,21 @@
+## [2.8.0] - 2026-12-14
+
+### Added
+
+- **Vocabulary-grounded query expansion (`#161`):** `query` (`src/engine/vocab.rs`) expands natural-language and split-identifier terms strictly against verified symbol definitions already present in `snapshot.json` (`expanded_terms`), respecting `path_prefix`. Ungrounded queries never fabricate synonyms and return plain zero-matches.
+- **Persisted search trail outcomes (`#162`):** `get_search_history` accepts optional `pattern`, `outcome` (`useful_hub`, `dead_end`, `corrected`), and `note` to tag `State.search_log` rows in `snapshot.json`, and `query` surfaces matching `prior_outcomes` (and `trail_warning` for exact `dead_end` trails) so subsequent scouts skip exhausted paths. CLI adds `search-history` (`--session-id`, `--pattern`, `--outcome`, `--note`) and `session-reads`.
+- **Bidirectional `impact_radius`:** `impact_radius` honors `direction` (`"dependents"`, `"dependencies"`, or `"both"`, plus `--direction` on CLI) across `edge.source -> edge.target` and rejects invalid directions cleanly.
+- **Real `coupling(mode="co_consumers")`:** Projects symbol `edges` (`consumer -> target`) onto shared downstream consumers with `shared_consumers`, `shared_consumer_count`, `jaccard`, and `exclude_symbols` filtering.
+- **`GEMINI.md` tool-group fallback:** `src/mcp/groups.rs` falls back to `GEMINI.md` when `AGENTS.md` is absent, re-resolves both files live on every request (`notifications/tools/list_changed`), and labels warnings/refusals with the active filename.
+
+### Fixed
+
+- **Zero-pollution startup & `.git/info/exclude` (`#153`):** `serve-mcp` and read-only CLI commands no longer open or create `.stele-context/store/lock` or `.git/stele-context/coordination.json` on an untouched git repository without `.stele-context.toml`. Lookups return `status: "not_indexed"` until explicit `index` (or opt-in), and creating a repo-local `.stele-context/` store idempotently registers `.stele-context/` in `.git/info/exclude`.
+- **Persisted `get_session_read_files`:** `get_context` with `session_id` now persists `Session.reads` and `Session.read_meta` into `snapshot.json`, so `get_session_read_files` survives server restarts.
+- **Strict 128-dim vector validation:** `bulk_store_embeddings`, `store_embedding`, and HNSW insert/search validate `VECTOR_DIM == 128` and finiteness so dimension mismatches fail cleanly instead of silently mis-scoring.
+- **Read-only Git lock hygiene:** Every read-only `git` subprocess across `src/` passes `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0` so read commands never contend on `.git/index.lock`.
+- **Documentation parity (`#190`):** Refreshed `README.md` tool counts (`26/44/62`) and live `tools/list` byte sizes (`10,290/14,580/19,181`), retired legacy 1.x Python/SQLite notes in `docs/architecture.md`, and added automated Rust doc-parity tests.
+
 ## [2.7.0] - 2026-12-11
 
 From an audit on Windows of whether Stele answers from a stale index without saying so (2026-12-11). With the installed 2.6.1, a commit or an uncommitted edit left `find_definition` answering `count: 0` with "Not defined or used in the 12 indexed files", which a weaker model reads as "this symbol does not exist"; only `ready` and `doctor` said `stale`. Indexing a folder on Windows never dropped its deleted or renamed files, and inside a git worktree `ready`, `doctor` and the CLI gave the wrong advice.

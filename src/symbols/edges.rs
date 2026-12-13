@@ -236,8 +236,9 @@ pub fn build(symbols: &[Symbol]) -> Vec<Edge> {
 fn resolve(symbols: &[Symbol]) -> Vec<Edge> {
     // 2.5: a Rust field (`field`) is reached only by a field use
     // (`field_access`, `struct_field`), and a field use reaches nothing else.
-    let mut definitions: HashMap<&str, Vec<(&str, &str, Option<&str>)>> = HashMap::new();
-    let mut fields: HashMap<&str, Vec<(&str, &str, Option<&str>)>> = HashMap::new();
+    type DefEntry<'a> = (&'a str, &'a str, Option<&'a str>);
+    let mut definitions: HashMap<&str, Vec<DefEntry<'_>>> = HashMap::new();
+    let mut fields: HashMap<&str, Vec<DefEntry<'_>>> = HashMap::new();
     for sym in symbols {
         if sym.role == "definition" {
             let table = if sym.kind == "field" {

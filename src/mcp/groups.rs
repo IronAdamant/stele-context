@@ -142,11 +142,12 @@ pub(crate) enum Hidden {
     Disabled,
 }
 
-/// Where a list came from: the operator's env var or the agent's AGENTS.md.
+/// Where a list came from: the operator's env var or the project's
+/// AGENTS.md / GEMINI.md file.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Source {
     Env,
-    File,
+    File(&'static str),
 }
 
 impl Source {
@@ -154,7 +155,7 @@ impl Source {
         match (self, key) {
             (Source::Env, "tools") => "STELE_TOOLS".to_string(),
             (Source::Env, _) => "STELE_DISABLE".to_string(),
-            (Source::File, _) => format!("the \"{TOOL}: {key}\" line in AGENTS.md"),
+            (Source::File(file), _) => format!("the \"{TOOL}: {key}\" line in {file}"),
         }
     }
 }
@@ -266,13 +267,13 @@ impl Selection {
         if let Some(allow) = &self.allow {
             set.push(match self.allow_from {
                 Source::Env => format!("STELE_TOOLS={}", allow.join(",")),
-                Source::File => format!("AGENTS.md {TOOL}: tools {}", allow.join(", ")),
+                Source::File(file) => format!("{file} {TOOL}: tools {}", allow.join(", ")),
             });
         }
         if !self.deny.is_empty() {
             set.push(match self.deny_from {
                 Source::Env => format!("STELE_DISABLE={}", self.deny.join(",")),
-                Source::File => format!("AGENTS.md {TOOL}: disable {}", self.deny.join(", ")),
+                Source::File(file) => format!("{file} {TOOL}: disable {}", self.deny.join(", ")),
             });
         }
         let off = if off.is_empty() {
@@ -286,17 +287,16 @@ impl Selection {
             format!(" (set by {})", set.join("; "))
         };
         format!(
-            "Tool groups on: {}; off: {off}{set}. Change them for this project with a \"{TOOL}: disable <groups>\" or \"{TOOL}: tools <groups>\" line in an agent-tools block in AGENTS.md.",
+            "Tool groups on: {}; off: {off}{set}. Change them for this project with a \"{TOOL}: disable <groups>\" or \"{TOOL}: tools <groups>\" line in an agent-tools block in AGENTS.md (or GEMINI.md).",
             on.join(", ")
         )
     }
 }
 
+type EnvLists = (Option<Vec<String>>, Option<Vec<String>>);
+
 /// The env lists, validated. Blank values count as unset.
-fn env_lists(
-    tools: Option<&str>,
-    disable: Option<&str>,
-) -> Result<(Option<Vec<String>>, Option<Vec<String>>), String> {
+fn env_lists(tools: Option<&str>, disable: Option<&str>) -> Result<EnvLists, String> {
     let tools = tools.filter(|text| !text.trim().is_empty());
     let disable = disable.filter(|text| !text.trim().is_empty());
     let allow = match tools {
@@ -381,7 +381,7 @@ fn checked(items: &[String], allow_all: bool, short: bool) -> Result<Vec<String>
 /// The `stele` lines of the first fenced block whose info string is
 /// `agent-tools`, as (key, list, line text). Lines for other tools are
 /// skipped; a line that names Stele but has no known key is a warning.
-fn agent_tools_lines(text: &str) -> (Vec<(String, String)>, Vec<String>) {
+fn agent_tools_lines(text: &str, file_label: &str) -> (Vec<(String, String)>, Vec<String>) {
     let mut lines = Vec::new();
     let mut warnings = Vec::new();
     let mut fence: Option<(char, usize)> = None;
@@ -428,7 +428,7 @@ fn agent_tools_lines(text: &str) -> (Vec<(String, String)>, Vec<String>) {
                     lines.push((key, list.to_string()));
                 } else {
                     warnings.push(format!(
-                        "AGENTS.md agent-tools: unknown key \"{key}\" for {TOOL}; use \"{TOOL}: tools <list>\" or \"{TOOL}: disable <list>\""
+                        "{file_label} agent-tools: unknown key \"{key}\" for {TOOL}; use \"{TOOL}: tools <list>\" or \"{TOOL}: disable <list>\""
                     ));
                 }
             }
@@ -463,8 +463,13 @@ struct FileLists {
     warnings: Vec<String>,
 }
 
+#[cfg(test)]
 fn file_lists(text: &str) -> FileLists {
-    let (lines, mut warnings) = agent_tools_lines(text);
+    file_lists_for(text, "AGENTS.md")
+}
+
+fn file_lists_for(text: &str, file_label: &str) -> FileLists {
+    let (lines, mut warnings) = agent_tools_lines(text, file_label);
     let mut out = FileLists::default();
     for (key, list) in lines {
         let items = split(&list, true);
@@ -493,7 +498,7 @@ fn file_lists(text: &str) -> FileLists {
                     format!("{err} for {TOOL}")
                 };
                 warnings.push(format!(
-                    "AGENTS.md agent-tools: {err}; line \"{TOOL}: {key} {}\" ignored",
+                    "{file_label} agent-tools: {err}; line \"{TOOL}: {key} {}\" ignored",
                     list.trim()
                 ));
             }
@@ -503,12 +508,28 @@ fn file_lists(text: &str) -> FileLists {
     out
 }
 
+/// Resolve the active `agent-tools` config file: `AGENTS.md` first, falling
+/// back to `GEMINI.md` when `AGENTS.md` is absent (suite Cross-Cutting #5).
+fn resolve_config_file(project: &Path) -> (PathBuf, &'static str) {
+    let agents = project.join("AGENTS.md");
+    if agents.is_file() {
+        return (agents, "AGENTS.md");
+    }
+    let gemini = project.join("GEMINI.md");
+    if gemini.is_file() {
+        return (gemini, "GEMINI.md");
+    }
+    (agents, "AGENTS.md")
+}
+
 /// The live MCP surface: env lists (fixed at startup), the project's
-/// AGENTS.md (re-read when its mtime or size changes) and the result.
+/// AGENTS.md / GEMINI.md (re-read when its path, mtime or size changes) and the result.
 pub(crate) struct Surface {
+    project: PathBuf,
     env_tools: Option<Vec<String>>,
     env_disable: Option<Vec<String>>,
     file: PathBuf,
+    file_label: &'static str,
     stamp: Option<(Option<SystemTime>, u64)>,
     selection: Selection,
     warnings: Vec<String>,
@@ -519,7 +540,7 @@ pub(crate) struct Surface {
 
 impl Surface {
     /// Read the env vars (an error is the exit-2 stderr line) and the
-    /// AGENTS.md of `project`.
+    /// AGENTS.md (or GEMINI.md fallback) of `project`.
     pub(crate) fn open(project: &Path) -> Result<Surface, String> {
         let tools = std::env::var("STELE_TOOLS").ok();
         let disable = std::env::var("STELE_DISABLE").ok();
@@ -535,19 +556,13 @@ impl Surface {
         disable: Option<&str>,
     ) -> Result<Surface, String> {
         let (env_tools, env_disable) = env_lists(tools, disable)?;
-        let file = {
-            let a = project.join("AGENTS.md");
-            if a.is_file() {
-                a
-            } else {
-                let g = project.join("GEMINI.md");
-                if g.is_file() { g } else { a }
-            }
-        };
+        let (file, file_label) = resolve_config_file(project);
         let mut surface = Surface {
+            project: project.to_path_buf(),
             env_tools,
             env_disable,
             file,
+            file_label,
             stamp: None,
             selection: NOTHING,
             warnings: Vec::new(),
@@ -557,22 +572,27 @@ impl Surface {
         Ok(surface)
     }
 
-    /// Stat AGENTS.md and reload it when it changed. True when the set of
-    /// exposed tools in `catalogue` changed.
+    /// Re-resolve AGENTS.md / GEMINI.md and reload when the active file or its
+    /// stamp changed. True when the set of exposed tools in `catalogue` changed.
     pub(crate) fn refresh(&mut self, catalogue: &[&str]) -> bool {
-        if stamp_of(&self.file) == self.stamp {
+        let (next_file, next_label) = resolve_config_file(&self.project);
+        let next_stamp = stamp_of(&next_file);
+        if next_file == self.file && next_stamp == self.stamp {
             return false;
         }
         let before = self.selection.visible(catalogue);
+        self.file = next_file;
+        self.file_label = next_label;
         self.reload();
         self.selection.visible(catalogue) != before
     }
 
     fn reload(&mut self) {
         self.stamp = stamp_of(&self.file);
+        let label = self.file_label;
         let lists = match self.stamp {
             Some(_) => match std::fs::read(&self.file) {
-                Ok(bytes) => file_lists(&String::from_utf8_lossy(&bytes)),
+                Ok(bytes) => file_lists_for(&String::from_utf8_lossy(&bytes), label),
                 Err(_) => FileLists::default(),
             },
             None => FileLists::default(),
@@ -580,11 +600,11 @@ impl Surface {
         // Per key: the operator's env var beats the agent's line.
         let (allow, allow_from) = match (&self.env_tools, lists.tools) {
             (Some(env), _) => (Some(env.clone()), Source::Env),
-            (None, file) => (file, Source::File),
+            (None, file) => (file, Source::File(label)),
         };
         let (deny, deny_from) = match (&self.env_disable, lists.disable) {
             (Some(env), _) => (env.clone(), Source::Env),
-            (None, file) => (file.unwrap_or_default(), Source::File),
+            (None, file) => (file.unwrap_or_default(), Source::File(label)),
         };
         self.selection = Selection {
             allow,
@@ -824,6 +844,66 @@ mod tests {
             surface.selection().refusal("document_lock", &Hidden::Disabled),
             "tool \"document_lock\" is disabled (group \"locks\") by the \"stele: disable\" line in AGENTS.md; remove \"locks\" from it to enable"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gemini_md_fallback_and_agents_md_precedence() {
+        let dir = crate::test_dir("groups-gemini");
+        std::fs::create_dir_all(&dir).unwrap();
+        let catalogue = &["doctor", "query", "document_lock", "annotations", "index"];
+        // Neither file initially: default surface.
+        let mut surface = Surface::with(&dir, None, None).unwrap();
+        assert!(surface.selection().is_default());
+
+        // Creating GEMINI.md mid-session activates fallback and refreshes.
+        std::fs::write(
+            dir.join("GEMINI.md"),
+            "```agent-tools\nstele: disable locks, notes\nstele: disable lokcs\n```\n",
+        )
+        .unwrap();
+        assert!(surface.refresh(catalogue));
+        assert_eq!(
+            surface.selection().hidden("document_lock"),
+            Some(Hidden::Disabled)
+        );
+        assert_eq!(
+            surface.selection().refusal("document_lock", &Hidden::Disabled),
+            "tool \"document_lock\" is disabled (group \"locks\") by the \"stele: disable\" line in GEMINI.md; remove \"locks\" from it to enable"
+        );
+        let instructions = surface.instructions(catalogue);
+        assert!(
+            instructions.contains("GEMINI.md agent-tools: unknown group \"lokcs\""),
+            "{instructions}"
+        );
+        assert!(
+            instructions.contains("(set by GEMINI.md stele: disable locks, notes)"),
+            "{instructions}"
+        );
+
+        // Adding AGENTS.md mid-session overrides GEMINI.md.
+        std::fs::write(
+            dir.join("AGENTS.md"),
+            "```agent-tools\nstele: disable index\n```\n",
+        )
+        .unwrap();
+        assert!(surface.refresh(catalogue));
+        assert!(surface.selection().hidden("document_lock").is_none());
+        assert_eq!(surface.selection().hidden("index"), Some(Hidden::Disabled));
+        assert!(surface
+            .selection()
+            .refusal("index", &Hidden::Disabled)
+            .contains("in AGENTS.md"));
+
+        // Removing AGENTS.md falls back cleanly to GEMINI.md again.
+        std::fs::remove_file(dir.join("AGENTS.md")).unwrap();
+        assert!(surface.refresh(catalogue));
+        assert_eq!(
+            surface.selection().hidden("document_lock"),
+            Some(Hidden::Disabled)
+        );
+        assert!(surface.selection().hidden("index").is_none());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

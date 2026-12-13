@@ -136,7 +136,7 @@ fn audio_segments(bytes: &[u8]) -> Vec<(String, usize, usize)> {
     let Some((rate, samples)) = wav_info(bytes) else {
         return vec![audio_note(bytes, "wav")];
     };
-    let seconds = if rate == 0 { 0 } else { samples / rate };
+    let seconds = samples.checked_div(rate).unwrap_or(0);
     let step = 30u32;
     if seconds <= step {
         return vec![(

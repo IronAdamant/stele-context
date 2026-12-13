@@ -14,10 +14,106 @@ pub use hnsw::Hnsw;
 use crate::chunk::signature;
 pub use bm25::Bm25;
 pub(crate) use bm25_cache::{load as load_bm25, save as save_bm25};
+pub(crate) use stem::{split_identifier, stem};
+
+/// Fixed dimensionality of Stele's signature and HNSW vector space (2.8 Bonus #8).
+pub const VECTOR_DIM: usize = 128;
 
 const ALPHA: f64 = 0.42;
 const EXACT_LIMIT: usize = 4096;
 const TIER2_BOOST: f64 = 1.3;
+
+/// Validate a caller-supplied f64 embedding vector against [`VECTOR_DIM`].
+pub fn validate_vector_f64(values: &[f64]) -> Result<(), String> {
+    if values.is_empty() {
+        return Err("invalid vector".to_string());
+    }
+    if values.len() != VECTOR_DIM {
+        return Err(format!(
+            "invalid vector dimension {} (expected {VECTOR_DIM})",
+            values.len()
+        ));
+    }
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err("invalid vector (non-finite value)".to_string());
+    }
+    Ok(())
+}
+
+/// Validate an f32 vector against [`VECTOR_DIM`].
+pub fn validate_vector_f32(values: &[f32]) -> Result<(), String> {
+    if values.is_empty() {
+        return Err("invalid vector".to_string());
+    }
+    if values.len() != VECTOR_DIM {
+        return Err(format!(
+            "invalid vector dimension {} (expected {VECTOR_DIM})",
+            values.len()
+        ));
+    }
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err("invalid vector (non-finite value)".to_string());
+    }
+    Ok(())
+}
+
+/// Checked cosine similarity: fails cleanly on empty, non-finite, or
+/// mismatched-dimension vectors rather than silently truncating or zero-padding.
+pub fn cosine_checked(left: &[f64], right: &[f32]) -> Result<f64, String> {
+    if left.is_empty() || right.is_empty() {
+        return Err("empty vector".to_string());
+    }
+    if left.len() != right.len() {
+        return Err(format!(
+            "vector dimension mismatch: query has {} dims, stored vector has {} dims",
+            left.len(),
+            right.len()
+        ));
+    }
+    let mut dot = 0.0f64;
+    let mut ln = 0.0f64;
+    let mut rn = 0.0f64;
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        let b = f64::from(b);
+        if !a.is_finite() || !b.is_finite() {
+            return Err("non-finite vector component".to_string());
+        }
+        dot += a * b;
+        ln += a * a;
+        rn += b * b;
+    }
+    if ln > 0.0 && rn > 0.0 {
+        Ok(dot / (ln.sqrt() * rn.sqrt()))
+    } else {
+        Ok(0.0)
+    }
+}
+
+/// Hybrid search with an explicit caller-supplied query vector, validating
+/// dimension compatibility across all stored vectors before scoring.
+pub fn hybrid_with_query_vector<'a>(
+    index: &Bm25,
+    docs: &[VectorDoc<'a>],
+    query: &str,
+    query_vector: &[f32],
+    top_k: usize,
+    rank_limit: usize,
+    base_alpha: f64,
+) -> Result<Vec<Scored>, String> {
+    validate_vector_f32(query_vector)?;
+    if top_k == 0 {
+        return Ok(Vec::new());
+    }
+    let query_f64: Vec<f64> = query_vector.iter().map(|&v| f64::from(v)).collect();
+    let mut vector: Vec<(String, f64)> = Vec::with_capacity(docs.len());
+    for doc in docs {
+        let score = cosine_checked(&query_f64, doc.values)?;
+        vector.push((doc.id.to_string(), score));
+    }
+    Ok(finish_hybrid(
+        index, docs, query, vector, top_k, rank_limit, base_alpha,
+    ))
+}
 
 #[derive(Clone)]
 pub struct Scored {
@@ -73,10 +169,22 @@ pub fn hybrid_ranked<'a>(
         return Vec::new();
     }
     let query_sig = signature(query);
-    let mut vector: Vec<(String, f64)> = docs
+    let vector: Vec<(String, f64)> = docs
         .iter()
         .map(|doc| (doc.id.to_string(), cosine_f32(&query_sig, doc.values)))
         .collect();
+    finish_hybrid(index, docs, query, vector, top_k, rank_limit, base_alpha)
+}
+
+fn finish_hybrid<'a>(
+    index: &Bm25,
+    docs: &[VectorDoc<'a>],
+    query: &str,
+    mut vector: Vec<(String, f64)>,
+    top_k: usize,
+    rank_limit: usize,
+    base_alpha: f64,
+) -> Vec<Scored> {
     if docs.len() > EXACT_LIMIT {
         vector = hnsw_search(&vector, top_k * 3);
     } else {
@@ -158,12 +266,18 @@ pub fn hnsw_search(scored: &[(String, f64)], k: usize) -> Vec<(String, f64)> {
     ordered
 }
 
-fn cosine_f32(left: &[f64; 128], right: &[f32]) -> f64 {
+fn cosine_f32(left: &[f64; VECTOR_DIM], right: &[f32]) -> f64 {
+    if right.len() != VECTOR_DIM {
+        return 0.0;
+    }
     let mut dot = 0.0f64;
     let mut ln = 0.0f64;
     let mut rn = 0.0f64;
-    for (index, value) in left.iter().enumerate() {
-        let other = right.get(index).copied().unwrap_or(0.0) as f64;
+    for (value, &other) in left.iter().zip(right.iter()) {
+        let other = f64::from(other);
+        if !other.is_finite() {
+            return 0.0;
+        }
         dot += value * other;
         ln += value * value;
         rn += other * other;
@@ -311,4 +425,58 @@ pub fn text_matches(pattern: &str, text: &str) -> Result<Vec<(usize, usize)>, St
         .into_iter()
         .map(|hit| (hit.start, hit.end))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vector_dimension_and_finiteness_are_validated() {
+        assert!(validate_vector_f64(&[]).is_err());
+        let short = validate_vector_f64(&[1.0; 3]).unwrap_err();
+        assert!(
+            short.contains("dimension 3") && short.contains("128"),
+            "{short}"
+        );
+        let long = validate_vector_f64(&[1.0; 384]).unwrap_err();
+        assert!(
+            long.contains("dimension 384") && long.contains("128"),
+            "{long}"
+        );
+        let mut bad = vec![0.0; VECTOR_DIM];
+        bad[0] = f64::NAN;
+        assert!(validate_vector_f64(&bad)
+            .unwrap_err()
+            .contains("non-finite"));
+        assert!(validate_vector_f64(&[0.5; VECTOR_DIM]).is_ok());
+
+        // cosine_checked rejects mismatched dimensions instead of silently truncating.
+        assert!(cosine_checked(&[1.0; 128], &[1.0; 64]).is_err());
+        assert!((cosine_checked(&[1.0; 128], &[1.0; 128]).unwrap() - 1.0).abs() < 1e-6);
+
+        // cosine_f32 refuses mismatched legacy vectors instead of mis-scoring.
+        assert_eq!(cosine_f32(&[1.0; 128], &[1.0; 3]), 0.0);
+        assert_eq!(cosine_f32(&[1.0; 128], &[1.0; 384]), 0.0);
+
+        // hybrid_with_query_vector fails cleanly on dimension mismatch.
+        let mut bm = Bm25::new();
+        bm.add("c1", "alpha beta");
+        let wrong_doc = [VectorDoc {
+            id: "c1",
+            values: &[1.0; 64],
+            tier2: true,
+        }];
+        assert!(
+            hybrid_with_query_vector(&bm, &wrong_doc, "alpha", &[1.0; 128], 5, 5, 0.42).is_err()
+        );
+        let right_doc = [VectorDoc {
+            id: "c1",
+            values: &[1.0; 128],
+            tier2: true,
+        }];
+        let hits =
+            hybrid_with_query_vector(&bm, &right_doc, "alpha", &[1.0; 128], 5, 5, 0.42).unwrap();
+        assert_eq!(hits.len(), 1);
+    }
 }

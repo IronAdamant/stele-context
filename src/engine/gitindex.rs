@@ -1,5 +1,6 @@
 //! A git checkout's index (`.git/index`, versions 2, 3 and 4), read without
 //! running git (2.4).
+#![allow(clippy::items_after_test_module)]
 //!
 //! A worktree overlay uses it to know a file is unchanged without reading
 //! it. When a file still has the size and mtime its index entry recorded,

@@ -1,4 +1,5 @@
 //! JSON parser and writer. Object keys keep insertion order.
+#![allow(clippy::items_after_test_module)]
 
 use std::fmt::Write as _;
 

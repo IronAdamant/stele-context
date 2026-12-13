@@ -65,7 +65,7 @@ pub(crate) fn median_interval_rank(n: usize) -> Result<usize, String> {
             break;
         }
     }
-    Ok(rank.min((n + 1) / 2))
+    Ok(rank.min(n.div_ceil(2)))
 }
 
 pub(crate) fn median_ci(values: &[f64]) -> Result<(f64, f64), String> {
@@ -209,14 +209,14 @@ fn pairwise_frequencies(n: usize, m: usize) -> Result<Vec<u64>, String> {
             let add = j;
             let left = cur[j - 1].clone();
             let earlier = prev[j].clone();
-            for u in 0..=(i * j) {
+            for (u, slot) in cur[j].iter_mut().enumerate().take(i * j + 1) {
                 let from_left = left.get(u).copied().unwrap_or(0);
                 let from_prev = if u >= add {
                     earlier.get(u - add).copied().unwrap_or(0)
                 } else {
                     0
                 };
-                cur[j][u] = from_left + from_prev;
+                *slot = from_left + from_prev;
             }
         }
         prev = cur;

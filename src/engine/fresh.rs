@@ -525,12 +525,11 @@ fn count(result: &Value, key: &str) -> usize {
 /// --left-right --count`. Run only for an answer that could not be
 /// refreshed; None without git.
 fn commits_between(root: &Path, from: &str, to: &str) -> Option<(usize, usize)> {
-    let output = std::process::Command::new("git")
+    let output = crate::root::git_readonly()
         .arg("-C")
         .arg(root)
         .args(["rev-list", "--left-right", "--count"])
         .arg(format!("{from}...{to}"))
-        .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
