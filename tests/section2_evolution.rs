@@ -571,7 +571,16 @@ fn detect_and_detect_changes_create_zero_files_on_untouched_git_repo() {
         &["config", "user.email", "test@example.com"][..],
         &["config", "user.name", "Test"][..],
         &["add", "src/lib.rs"][..],
-        &["commit", "-q", "-m", "initial"][..],
+        &[
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
+            "commit",
+            "-q",
+            "-m",
+            "initial",
+        ][..],
     ] {
         let status = Command::new("git")
             .args(args)
