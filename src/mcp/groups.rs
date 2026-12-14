@@ -510,26 +510,28 @@ fn file_lists_for(text: &str, file_label: &str) -> FileLists {
 
 /// Resolve the active `agent-tools` config file: `AGENTS.md` first, falling
 /// back to `GEMINI.md` when `AGENTS.md` is absent (suite Cross-Cutting #5).
-fn resolve_config_file(project: &Path) -> (PathBuf, &'static str) {
+fn resolve_config_file(
+    project: &Path,
+) -> (PathBuf, &'static str, Option<(Option<SystemTime>, u64)>) {
     let agents = project.join("AGENTS.md");
-    if agents.is_file() {
-        return (agents, "AGENTS.md");
+    if let Some(stamp) = stamp_of(&agents) {
+        return (agents, "AGENTS.md", Some(stamp));
     }
     let gemini = project.join("GEMINI.md");
-    if gemini.is_file() {
-        return (gemini, "GEMINI.md");
+    if let Some(stamp) = stamp_of(&gemini) {
+        return (gemini, "GEMINI.md", Some(stamp));
     }
-    (agents, "AGENTS.md")
+    (agents, "AGENTS.md", None)
 }
 
 /// The live MCP surface: env lists (fixed at startup), the project's
-/// AGENTS.md / GEMINI.md (re-read when its path, mtime or size changes) and the result.
+/// AGENTS.md / GEMINI.md fallback (re-read when its path, mtime or size
+/// changes) and the result.
 pub(crate) struct Surface {
     project: PathBuf,
     env_tools: Option<Vec<String>>,
     env_disable: Option<Vec<String>>,
     file: PathBuf,
-    file_label: &'static str,
     stamp: Option<(Option<SystemTime>, u64)>,
     selection: Selection,
     warnings: Vec<String>,
@@ -556,13 +558,12 @@ impl Surface {
         disable: Option<&str>,
     ) -> Result<Surface, String> {
         let (env_tools, env_disable) = env_lists(tools, disable)?;
-        let (file, file_label) = resolve_config_file(project);
+        let (file, _, _) = resolve_config_file(project);
         let mut surface = Surface {
             project: project.to_path_buf(),
             env_tools,
             env_disable,
             file,
-            file_label,
             stamp: None,
             selection: NOTHING,
             warnings: Vec::new(),
@@ -575,21 +576,19 @@ impl Surface {
     /// Re-resolve AGENTS.md / GEMINI.md and reload when the active file or its
     /// stamp changed. True when the set of exposed tools in `catalogue` changed.
     pub(crate) fn refresh(&mut self, catalogue: &[&str]) -> bool {
-        let (next_file, next_label) = resolve_config_file(&self.project);
-        let next_stamp = stamp_of(&next_file);
-        if next_file == self.file && next_stamp == self.stamp {
+        let (file, _, stamp) = resolve_config_file(&self.project);
+        if file == self.file && stamp == self.stamp {
             return false;
         }
         let before = self.selection.visible(catalogue);
-        self.file = next_file;
-        self.file_label = next_label;
         self.reload();
         self.selection.visible(catalogue) != before
     }
 
     fn reload(&mut self) {
-        self.stamp = stamp_of(&self.file);
-        let label = self.file_label;
+        let (file, label, stamp) = resolve_config_file(&self.project);
+        self.file = file;
+        self.stamp = stamp;
         let lists = match self.stamp {
             Some(_) => match std::fs::read(&self.file) {
                 Ok(bytes) => file_lists_for(&String::from_utf8_lossy(&bytes), label),
@@ -641,6 +640,9 @@ impl Surface {
 
 fn stamp_of(path: &Path) -> Option<(Option<SystemTime>, u64)> {
     let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     Some((meta.modified().ok(), meta.len()))
 }
 
@@ -903,6 +905,58 @@ mod tests {
             Some(Hidden::Disabled)
         );
         assert!(surface.selection().hidden("index").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gemini_md_fallback_and_mid_session_switch() {
+        let dir = crate::test_dir("groups-gemini-switch");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cat = &["doctor", "document_lock", "query", "save_kv_state"];
+
+        // Start with neither file; creating GEMINI.md mid-session is detected.
+        let mut surface = Surface::with(&dir, None, None).unwrap();
+        assert!(surface.selection().is_default());
+        std::fs::write(
+            dir.join("GEMINI.md"),
+            "```agent-tools\nstele: disable locks\n```\n",
+        )
+        .unwrap();
+        assert!(surface.refresh(cat));
+        assert_eq!(
+            surface.selection().hidden("document_lock"),
+            Some(Hidden::Disabled)
+        );
+        assert!(surface.selection().hidden("save_kv_state").is_none());
+
+        // Creating AGENTS.md later takes precedence over GEMINI.md.
+        std::fs::write(
+            dir.join("AGENTS.md"),
+            "```agent-tools\nstele: disable kv\n```\n",
+        )
+        .unwrap();
+        assert!(surface.refresh(cat));
+        assert!(surface.selection().hidden("document_lock").is_none());
+        assert_eq!(
+            surface.selection().hidden("save_kv_state"),
+            Some(Hidden::Disabled)
+        );
+
+        // Removing AGENTS.md falls back to GEMINI.md again.
+        std::fs::remove_file(dir.join("AGENTS.md")).unwrap();
+        assert!(surface.refresh(cat));
+        assert_eq!(
+            surface.selection().hidden("document_lock"),
+            Some(Hidden::Disabled)
+        );
+
+        // Startup with only GEMINI.md loads it immediately.
+        let started = Surface::with(&dir, None, None).unwrap();
+        assert_eq!(
+            started.selection().hidden("document_lock"),
+            Some(Hidden::Disabled)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -435,6 +435,40 @@ fn editing_agents_md_mid_session_changes_the_list() {
     assert_eq!(restored, vec![lite_reply(7)]);
 }
 
+#[test]
+fn editing_gemini_md_mid_session_changes_the_list() {
+    let project = Project::new(None);
+    let mut live = Live::start(&project, &[]);
+    let _ = live.ask(1, INIT);
+    let before = live.ask(2, &list(2));
+    assert_eq!(before, vec![lite_reply(2)]);
+
+    std::fs::write(
+        project.dir.join("GEMINI.md"),
+        "```agent-tools\nstele: disable locks\n```\n",
+    )
+    .expect("write GEMINI.md");
+    let after = live.ask(3, &list(3));
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert_eq!(after[0], CHANGED);
+    let names = listed(&after[1]);
+    assert!(!has(&names, "document_lock"));
+    assert!(has(&names, "query"));
+
+    // AGENTS.md takes precedence when added later.
+    std::fs::write(
+        project.dir.join("AGENTS.md"),
+        "```agent-tools\nstele: disable notes\n```\n",
+    )
+    .expect("write AGENTS.md");
+    let switched = live.ask(4, &list(4));
+    assert_eq!(switched.len(), 2, "{switched:?}");
+    assert_eq!(switched[0], CHANGED);
+    let names = listed(&switched[1]);
+    assert!(has(&names, "document_lock"));
+    assert!(!has(&names, "annotations"));
+}
+
 /// Prints the tools/list size with everything on and with each group that
 /// overlaps another suite tool switched off.
 #[test]
