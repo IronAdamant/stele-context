@@ -32,6 +32,7 @@ The product is the std-only Rust binary.
 | `src/chunk/`, `src/search/`, `src/store/` | Chunks, BM25, on-disk state |
 | `src/symbols/`, `src/lang/`, `src/syntax/` | Extractors and lossless scanners |
 | `src/media/`, `src/mcp/`, `src/http_serve.rs` | Media, stdio MCP, local HTTP |
+| `src/velum/` | Verbatim embedded Velum core subset (`crypto.rs`, verified by `tests/velum_copy.rs`) |
 | `parity/fixtures/` | Small files in many languages, including media. Rust tests read them |
 | `parity/goldens/` | `fixtures.json`, `media.json`, `corpora.json`, `extensions.json` |
 | `parity/.cache/` | Gitignored rich and flask trees from `scripts/fetch_corpora.sh` |

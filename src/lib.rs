@@ -21,6 +21,7 @@ pub mod search;
 pub mod store;
 pub mod symbols;
 pub mod syntax;
+pub mod velum;
 pub mod walk;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
