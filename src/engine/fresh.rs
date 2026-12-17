@@ -319,16 +319,22 @@ impl Engine {
                 self.drop_path(path);
             }
             self.rebuild_bm25();
-            self.store.save(
+            if let Err(err) = self.store.save(
                 "refresh",
                 &Value::object(vec![("removed", Value::Int(gone.len() as i64))]),
-            )?;
+            ) {
+                self.rollback_to_disk();
+                return Err(err);
+            }
         } else if drift.old_format && !self.store.has_summary() {
             // Upgrade pre-2.6 stores on disk even when no file changed.
-            self.store.save(
+            if let Err(err) = self.store.save(
                 "refresh",
                 &Value::object(vec![("upgraded", Value::Bool(true))]),
-            )?;
+            ) {
+                self.rollback_to_disk();
+                return Err(err);
+            }
         }
         // New files the walk left out (ignored) are not offered again.
         {

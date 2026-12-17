@@ -1175,7 +1175,7 @@ fn refresh_before_lookup(
                 "refreshing it takes longer than this call may wait",
                 &fix,
             );
-            let id = match jobs.start(engine, &done.paths, false, "", "refresh") {
+            let id = match jobs.start(engine, &done.paths, drift.old_format, "", "refresh") {
                 Ok(id) | Err(id) => id,
             };
             let line = jobs

@@ -83,6 +83,18 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Reload the on-disk snapshot and invalidate derived in-memory caches so a
+    /// failed save never leaves unsaved mutations visible to later calls.
+    pub(crate) fn rollback_to_disk(&mut self) {
+        if self.store.reload_full().is_ok() {
+            self.bm25 = Bm25::new();
+            self.bm25_ready = false;
+            self.bm25_excluded.clear();
+            self.hnsw_ready.set(false);
+            self.graph_cache.set(None);
+        }
+    }
+
     /// Run the next `index` calls as this job.
     pub(crate) fn attach_progress(&mut self, progress: std::sync::Arc<progress::Progress>) {
         self.progress = Some(progress);
@@ -703,13 +715,16 @@ impl Engine {
         let removed = before as i64 - self.store.state.documents.len() as i64;
         // 2.7: the commit is recorded only by a run that covered every
         // folder the index holds; indexing one file after a commit does not
-        // make the rest current. Restore the previous head if saving fails so
-        // later lookups in the same process still know the index is behind.
-        let prev_head = self.store.state.indexed_head.clone();
+        // make the rest current. When a forced rebuild (e.g. pre-2.6 upgrade)
+        // stops early on a time budget, skip saving so `summary.json` is not
+        // written prematurely before the background forced job finishes.
         if let Some(head) = head.as_ref().filter(|_| stopped.is_none() && covers_all) {
             self.store.state.indexed_head = head.clone();
         }
-        if !indexed_rows.is_empty() || removed > 0 || force || (head_moved && stopped.is_none()) {
+        let should_save = (!indexed_rows.is_empty() && !(force && stopped.is_some()))
+            || removed > 0
+            || ((force || head_moved) && stopped.is_none());
+        if should_save {
             self.rebuild_bm25();
             if !self.overlay && !self.store.is_ephemeral() {
                 crate::root::ensure_git_exclude(&self.project_dir(), &self.storage);
@@ -736,7 +751,7 @@ impl Engine {
                     ("removed", Value::Int(removed.max(0))),
                 ]),
             ) {
-                self.store.state.indexed_head = prev_head;
+                self.rollback_to_disk();
                 return Err(err);
             }
             if self.max_history_entries > 0

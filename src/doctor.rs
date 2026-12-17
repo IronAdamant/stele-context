@@ -43,14 +43,17 @@ pub fn report(storage_flag: Option<&Path>, human: bool) -> Response {
     };
     let snapshot_path = storage.join("store").join("snapshot.json");
     let native = snapshot_path.is_file();
+    let opted_in = crate::engine::Engine::is_opted_in(&cwd, storage_flag);
     let parsed = read_snapshot(&snapshot_path);
     let mut steps: Vec<String> = Vec::new();
     if native && parsed.error.is_none() {
         steps.push("A native store is present. snapshot.json parsed.".to_string());
     } else if parsed.error.is_some() {
         steps.push("snapshot.json did not parse. The native store was left untouched.".to_string());
+    } else if opted_in {
+        steps.push("No index yet; the first lookup builds it (or run index).".to_string());
     } else {
-        steps.push("No 2.0 store yet. Index a directory to create the native store.".to_string());
+        steps.push("No index yet. Index a directory (or add .stele-context.toml) to create the native store.".to_string());
     }
     if let Some((_, tree)) = &worktree {
         steps.insert(0, format!(
@@ -91,7 +94,7 @@ pub fn report(storage_flag: Option<&Path>, human: bool) -> Response {
         ("stele_version", Value::string(VERSION)),
         ("document_count", Value::Int(parsed.documents)),
         ("chunk_count", Value::Int(parsed.chunks)),
-        ("index_health", parsed.index_health(&storage)),
+        ("index_health", parsed.index_health(&storage, opted_in)),
         ("db_health", parsed.db_health(&storage)),
         ("search_quality", parsed.search_quality(&storage)),
         (
@@ -235,7 +238,7 @@ fn read_snapshot(path: &Path) -> ParsedStore {
 }
 
 impl ParsedStore {
-    fn index_health(&self, storage: &Path) -> Value {
+    fn index_health(&self, storage: &Path, opted_in: bool) -> Value {
         let symbol_graph_status = if self.symbols > 0 {
             "ready"
         } else if self.chunks > 0 {
@@ -255,10 +258,13 @@ impl ParsedStore {
             alerts.push(error.clone());
         }
         if self.documents == 0 && self.error.is_none() {
-            alerts.push(
+            alerts.push(if opted_in {
+                "No documents indexed yet; the first lookup builds the index (or run index)."
+                    .to_string()
+            } else {
                 "No documents indexed; run index on project paths before search or symbols."
-                    .to_string(),
-            );
+                    .to_string()
+            });
         }
         if self.chunks > 0 && self.symbols == 0 {
             alerts.push(
