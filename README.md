@@ -151,7 +151,7 @@ To keep only a few groups instead, list them: `stele: tools search, symbols` (`c
 
 Stele checks `AGENTS.md` (and `GEMINI.md` fallback) size and mtime on every request. When an edit changes the tool list it sends `notifications/tools/list_changed` and the client refetches the list; no restart. A line with an unknown name, or one that tries to switch off `core`, is ignored and reported as a warning in the `initialize` instructions and `doctor`. An env var beats the matching line: `STELE_TOOLS` replaces `stele: tools`, `STELE_DISABLE` replaces `stele: disable`.
 
-### What's new in v2.8.0 (Section 2 Evolution)
+### What's new in v2.8.0
 
 - **Zero-pollution startup & `.git/info/exclude` (`#153`):** Starting `serve-mcp` and running read-only calls (`doctor`, `find_definition`, `query`, `stats`, `detect_changes`, `get_search_history`, `document_lock status`, etc.) on an untouched git repository without `.stele-context.toml` or a set storage folder (`STELE_CONTEXT_STORAGE_DIR` / `--storage-dir`) creates zero `.stele-context/` files or lockfiles (lookups return `status: "not_indexed"` until explicit `index` or opt-in). Creating a repo-local `.stele-context/` store idempotently registers `.stele-context/` in `.git/info/exclude`.
 - **Read-only Git lock hygiene:** Every read-only `git` subprocess across `src/` routes through `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0` (`src/root.rs`), preventing `.git/index.lock` contention during parallel agent runs.
@@ -252,7 +252,7 @@ cargo build --release --locked
 
 ### Further documentation
 
-- **[AGENTS.md](AGENTS.md)** — Single-file agent guide (architecture map, hard invariants, Section 2 schemas, MCP/CLI contracts, gotchas)
+- **[AGENTS.md](AGENTS.md)** — Single-file agent guide (architecture map, hard invariants, tool schemas, MCP/CLI contracts, gotchas)
 - [docs/architecture.md](docs/architecture.md) — Rust 2.x native store, search, symbol graph, and MCP internals
 - [docs/agent-workflow.md](docs/agent-workflow.md) & [docs/philosophy.md](docs/philosophy.md) — Tier 1 vs Tier 2 and agent workflows
 - [MIGRATION.md](MIGRATION.md), [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), [STABILITY.md](STABILITY.md)

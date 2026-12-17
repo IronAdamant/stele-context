@@ -76,6 +76,10 @@ pub struct Engine {
     /// New files a refresh offered to `index` that its walk left out
     /// (ignored): not offered again by this process (2.7, `fresh`).
     not_indexed: std::cell::RefCell<HashSet<String>>,
+    /// True when this project opted in to auto-building on first lookup
+    /// (on-disk store, `.stele-context.toml`, `--storage-dir`, or
+    /// `STELE_CONTEXT_STORAGE_DIR`).
+    opted_in: bool,
 }
 
 impl Engine {
@@ -277,6 +281,7 @@ impl Engine {
         } else {
             crate::root::resolved(&cwd)
         };
+        let opted_in = Self::is_opted_in(&cwd, storage_flag);
         Ok(Engine {
             cwd,
             storage: storage.clone(),
@@ -305,6 +310,7 @@ impl Engine {
             overlay: false,
             progress: None,
             not_indexed: std::cell::RefCell::new(HashSet::new()),
+            opted_in,
         })
     }
 
@@ -371,6 +377,7 @@ impl Engine {
             overlay: false,
             progress: None,
             not_indexed: std::cell::RefCell::new(HashSet::new()),
+            opted_in: true,
         })
         .map(|mut engine| {
             if !engine.documents_only {
@@ -696,7 +703,9 @@ impl Engine {
         let removed = before as i64 - self.store.state.documents.len() as i64;
         // 2.7: the commit is recorded only by a run that covered every
         // folder the index holds; indexing one file after a commit does not
-        // make the rest current.
+        // make the rest current. Restore the previous head if saving fails so
+        // later lookups in the same process still know the index is behind.
+        let prev_head = self.store.state.indexed_head.clone();
         if let Some(head) = head.as_ref().filter(|_| stopped.is_none() && covers_all) {
             self.store.state.indexed_head = head.clone();
         }
@@ -719,14 +728,17 @@ impl Engine {
                     now_secs(),
                 );
             }
-            self.store.save(
+            if let Err(err) = self.store.save(
                 "index",
                 &Value::object(vec![
                     ("indexed", Value::Int(indexed_rows.len() as i64)),
                     ("skipped", Value::Int(skipped_rows.len() as i64)),
                     ("removed", Value::Int(removed.max(0))),
                 ]),
-            )?;
+            ) {
+                self.store.state.indexed_head = prev_head;
+                return Err(err);
+            }
             if self.max_history_entries > 0
                 && self.store.state.change_log.len() > self.max_history_entries as usize
             {
@@ -1604,7 +1616,7 @@ impl Engine {
         let mut steps = Vec::new();
         if documents == 0 {
             let paths = progress::source_folders(&self.project_dir());
-            let detail = if Self::is_opted_in(&self.cwd, None) || !self.store.is_ephemeral() {
+            let detail = if self.opted_in || !self.store.is_ephemeral() {
                 format!(
                     "Nothing is indexed yet. Run {} (or make a lookup to build it automatically).",
                     hints.index_call(&paths)
@@ -1897,7 +1909,12 @@ impl Engine {
     pub(crate) fn doctor_brief(&self) -> Value {
         let hints = crate::mcp::hints::Hints::current(&self.project_dir());
         let ready = if self.store.is_ephemeral() && !self.overlay {
-            crate::readiness::of_storage(&self.storage, &self.project_dir(), &hints)
+            crate::readiness::of_storage_with(
+                &self.storage,
+                &self.project_dir(),
+                &hints,
+                self.opted_in,
+            )
         } else {
             crate::readiness::of_engine(self, &hints)
         };

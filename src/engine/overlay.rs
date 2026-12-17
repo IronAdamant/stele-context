@@ -333,6 +333,7 @@ impl Slot {
             overlay: true,
             progress: None,
             not_indexed: std::cell::RefCell::new(HashSet::new()),
+            opted_in: true,
         };
         let base_docs: HashMap<String, (String, u64, i64)> = base
             .store

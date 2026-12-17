@@ -415,8 +415,9 @@ fn worktree_root_can_be_set_once_for_the_session() {
     assert!(added.contains("\"worktree\":\""), "{added}");
 }
 
-/// 2.6 (C1, C2): `ready --json` answers one line with exit 0 on a project
-/// never indexed, and a CLI lookup there fails instead of finding nothing.
+/// 2.6/2.9: `ready --json` answers one line with exit 0 on a project never
+/// indexed; with `STELE_CONTEXT_STORAGE_DIR` set a CLI lookup auto-builds
+/// (`index_built`), while an un-opted repo fails `not_indexed` with zero files.
 #[test]
 fn ready_and_lookups_on_a_store_never_built() {
     let trees = Trees::new("ready");
@@ -444,9 +445,34 @@ fn ready_and_lookups_on_a_store_never_built() {
     );
     let text = run(&["ready"]);
     assert!(String::from_utf8_lossy(&text.stdout).starts_with("missing: "));
+    // With STELE_CONTEXT_STORAGE_DIR set, the first CLI lookup auto-builds.
     let lookup = run(&["find-definition", "retired_helper"]);
-    assert_ne!(lookup.status.code(), Some(0));
+    assert_eq!(lookup.status.code(), Some(0));
     let out = String::from_utf8_lossy(&lookup.stdout);
-    assert!(out.contains("not_indexed"), "{out}");
-    assert!(out.contains("stele-context index"), "{out}");
+    assert!(out.contains("index_built"), "{out}");
+
+    // Without STELE_CONTEXT_STORAGE_DIR, --storage-dir, or .stele-context.toml,
+    // a CLI lookup fails `not_indexed` and creates zero files.
+    let unopted = std::env::temp_dir().join(format!("stele-m5-unopted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&unopted);
+    std::fs::create_dir_all(unopted.join("src")).unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&unopted)
+        .status()
+        .expect("git init")
+        .success());
+    std::fs::write(unopted.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+    let fail = Command::new(BINARY)
+        .current_dir(&unopted)
+        .args(["find-definition", "x"])
+        .env_remove("STELE_CONTEXT_STORAGE_DIR")
+        .output()
+        .expect("run unopted");
+    assert_ne!(fail.status.code(), Some(0));
+    let fail_out = String::from_utf8_lossy(&fail.stdout);
+    assert!(fail_out.contains("not_indexed"), "{fail_out}");
+    assert!(fail_out.contains("stele-context index"), "{fail_out}");
+    assert!(!unopted.join(".stele-context").exists());
+    let _ = std::fs::remove_dir_all(&unopted);
 }

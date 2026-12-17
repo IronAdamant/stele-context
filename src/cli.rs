@@ -192,7 +192,8 @@ impl Parsed {
             };
         }
         let store_on_disk = Engine::has_store(&cwd, self.storage.as_deref());
-        if auto_tree.is_none() && !store_on_disk && lookup {
+        let opted_in = store_on_disk || Engine::is_opted_in(&cwd, self.storage.as_deref());
+        if auto_tree.is_none() && !opted_in && lookup {
             let project = crate::root::detect_project_root(&cwd).unwrap_or_else(|| cwd.clone());
             let storage = Engine::storage_path_for(&cwd, self.storage.as_deref())
                 .map(|p| p.display().to_string())
@@ -259,23 +260,62 @@ impl Parsed {
         if !store_on_disk && !readonly_cli && auto_tree.is_none() {
             crate::root::ensure_git_exclude(&engine.project_dir(), &engine.storage);
         }
-        // 2.6 (C2): a lookup on an empty index fails instead of answering
-        // "nothing found"; "no definitions" only ever means "indexed, and
-        // not there".
+        // 2.6/2.9: a lookup on an opted-in empty index builds it automatically
+        // instead of failing `not_indexed`; if nothing is found to index, fail
+        // loudly instead of answering "nothing found".
+        let mut built_note: Option<String> = None;
         if LOOKUP_COMMANDS.contains(&command.as_str()) && engine.document_count() == 0 {
             let folders = crate::engine::progress::source_folders(&engine.project_dir());
-            return Response::failure(
-                &command,
-                EXIT_ERROR,
-                ErrorBody::new(
-                    "not_indexed",
-                    format!(
-                        "Nothing is indexed yet (store {}), so {command} cannot answer.",
-                        engine.storage.display()
+            if opted_in {
+                match engine.index(&folders, false) {
+                    Ok(_) if engine.document_count() > 0 => {
+                        built_note = Some(format!(
+                            "The index was empty; built it on first use ({} documents under {}).",
+                            engine.document_count(),
+                            folders.join(", ")
+                        ));
+                    }
+                    Ok(_) => {
+                        return Response::failure(
+                            &command,
+                            EXIT_ERROR,
+                            ErrorBody::new(
+                                "not_indexed",
+                                format!(
+                                    "The index is empty and building it found nothing to index under {} (store {}).",
+                                    folders.join(", "),
+                                    engine.storage.display()
+                                ),
+                                format!("stele-context index {}", folders.join(" ")),
+                            ),
+                        );
+                    }
+                    Err(message) => {
+                        return Response::failure(
+                            &command,
+                            EXIT_ERROR,
+                            ErrorBody::new(
+                                "command_failed",
+                                format!("Auto-building the index failed: {message}"),
+                                format!("stele-context index {}", folders.join(" ")),
+                            ),
+                        );
+                    }
+                }
+            } else {
+                return Response::failure(
+                    &command,
+                    EXIT_ERROR,
+                    ErrorBody::new(
+                        "not_indexed",
+                        format!(
+                            "Nothing is indexed yet (store {}), so {command} cannot answer.",
+                            engine.storage.display()
+                        ),
+                        format!("stele-context index {}", folders.join(" ")),
                     ),
-                    format!("stele-context index {}", folders.join(" ")),
-                ),
-            );
+                );
+            }
         }
         if command == "serve" {
             return match crate::http_serve::listen(engine, &self.host, self.port) {
@@ -345,6 +385,11 @@ impl Parsed {
         let result = result.map(|mut value| {
             if let Some(before) = prepared {
                 before.apply(&mut value);
+            }
+            if let Some(note) = built_note {
+                if let Value::Object(pairs) = &mut value {
+                    pairs.push(("index_built".to_string(), Value::string(note)));
+                }
             }
             value
         });

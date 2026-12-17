@@ -189,6 +189,22 @@ fn int_field(value: &Value, key: &str) -> i64 {
     }
 }
 
+fn cli_json(cwd: &Path, args: &[&str]) -> Value {
+    let out = Command::new(BINARY)
+        .current_dir(cwd)
+        .args(args)
+        .env_remove("STELE_CONTEXT_STORAGE_DIR")
+        .output()
+        .expect("run cli");
+    assert!(
+        out.status.success(),
+        "cli {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    json::parse(&String::from_utf8_lossy(&out.stdout)).expect("parse cli json")
+}
+
 #[test]
 fn first_lookup_with_storage_env_builds_index_inline_without_opt_in_file() {
     let repo = TempDir::new("env-inline");
@@ -236,26 +252,102 @@ fn first_lookup_background_job_uses_shape4_message() {
         ],
     );
     let (reply, err) = srv.call("find_definition", r#"{"symbol":"alpha_bg"}"#);
-    if str_field(&reply, "status") == "building" {
-        assert!(err);
-        let msg = str_field(&reply, "error");
-        assert!(
-            msg.starts_with("started: about ") && msg.contains("; ask again with find_definition"),
-            "{msg}"
-        );
-        let job_id = str_field(&reply, "job_id");
-        let (done, done_err) = srv.call(
-            "job_status",
-            &format!(r#"{{"job_id":"{job_id}","waitSeconds":60}}"#),
-        );
-        assert!(!done_err, "{}", json::to_string(&done));
-        let (again, again_err) = srv.call("find_definition", r#"{"symbol":"alpha_bg"}"#);
-        assert!(!again_err, "{}", json::to_string(&again));
-        assert_eq!(int_field(&again, "count"), 1, "{}", json::to_string(&again));
-    } else {
-        assert!(!err, "{}", json::to_string(&reply));
-        assert_eq!(int_field(&reply, "count"), 1, "{}", json::to_string(&reply));
+    assert!(
+        err,
+        "expected Shape 4 building error, got: {}",
+        json::to_string(&reply)
+    );
+    assert_eq!(
+        str_field(&reply, "status"),
+        "building",
+        "{}",
+        json::to_string(&reply)
+    );
+    let msg = str_field(&reply, "error");
+    assert!(
+        msg.starts_with("started: about ") && msg.contains("; ask again with find_definition"),
+        "{msg}"
+    );
+    let job_id = str_field(&reply, "job_id");
+    let (done, done_err) = srv.call(
+        "job_status",
+        &format!(r#"{{"job_id":"{job_id}","waitSeconds":60}}"#),
+    );
+    assert!(!done_err, "{}", json::to_string(&done));
+    let (again, again_err) = srv.call("find_definition", r#"{"symbol":"alpha_bg"}"#);
+    assert!(!again_err, "{}", json::to_string(&again));
+    assert_eq!(int_field(&again, "count"), 1, "{}", json::to_string(&again));
+}
+
+#[test]
+fn cli_first_lookup_auto_builds_and_storage_flag_agrees_with_ready_and_doctor() {
+    let repo = TempDir::new("cli-auto");
+    let store = TempDir::new("cli-auto-store");
+    init_git_repo(&repo.dir);
+    repo.write("src/lib.rs", "pub fn cli_auto_sym() -> u32 { 11 }\n");
+    git(&repo.dir, &["add", "."]);
+    git(&repo.dir, &["commit", "-q", "-m", "init"]);
+
+    let store_str = store.dir.display().to_string();
+    // --storage-dir (no env, no toml): ready --json agrees first lookup builds it.
+    let ready_val = cli_json(&repo.dir, &["ready", "--json", "--storage-dir", &store_str]);
+    assert!(
+        str_field(&ready_val, "summary").contains("the first lookup builds it"),
+        "{}",
+        json::to_string(&ready_val)
+    );
+    // CLI find-definition with --storage-dir auto-builds inline and returns the symbol.
+    let out = cli_json(
+        &repo.dir,
+        &[
+            "find-definition",
+            "cli_auto_sym",
+            "--storage-dir",
+            &store_str,
+        ],
+    );
+    let res = get(&out, "result").expect("result");
+    assert_eq!(int_field(res, "count"), 1, "{}", json::to_string(res));
+    assert!(
+        str_field(res, "index_built").contains("built it on first use"),
+        "{}",
+        json::to_string(res)
+    );
+    assert!(!repo.dir.join(".stele-context").exists());
+}
+
+fn strip_symbols_array(snap: &str) -> String {
+    let key = "\"symbols\":[";
+    let start = snap.find(key).expect("symbols array") + key.len();
+    let mut depth = 1usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut end = start;
+    for (off, ch) in snap[start..].char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = start + off;
+                    break;
+                }
+            }
+            _ => {}
+        }
     }
+    format!("{}{}", &snap[..start], &snap[end..])
 }
 
 #[test]
@@ -268,31 +360,18 @@ fn pre_2_6_store_auto_rebuilds_on_first_lookup() {
     git(&repo.dir, &["commit", "-q", "-m", "init"]);
 
     let store_str = store.dir.display().to_string();
-    let idx = Command::new(BINARY)
-        .current_dir(&repo.dir)
-        .args(["index", "src", "--storage-dir", &store_str])
-        .output()
-        .expect("index");
-    assert!(idx.status.success());
+    cli_json(&repo.dir, &["index", "src", "--storage-dir", &store_str]);
 
-    // Simulate a pre-2.6 store: no summary.json and empty indexed_head.
+    // Simulate a pre-2.6 store with matching indexed_head (not empty) and
+    // empty symbols while file mtime/size on disk are unchanged: only
+    // Drift::old_format + force=true will re-extract symbols and write summary.json.
     let summary_path = store.dir.join("store/summary.json");
     fs::remove_file(&summary_path).expect("remove summary.json");
     let snap_path = store.dir.join("store/snapshot.json");
     let snap = fs::read_to_string(&snap_path).expect("read snapshot");
-    let head_pos = snap.find("\"indexed_head\":\"").expect("indexed_head");
-    let val_start = head_pos + "\"indexed_head\":\"".len();
-    let val_end = val_start + snap[val_start..].find('"').unwrap();
-    let stripped = format!("{}{}", &snap[..val_start], &snap[val_end..]);
-    fs::write(&snap_path, stripped).expect("write pre-2.6 snapshot");
+    fs::write(&snap_path, strip_symbols_array(&snap)).expect("write pre-2.6 snapshot");
 
-    let before_ready = Command::new(BINARY)
-        .current_dir(&repo.dir)
-        .args(["ready", "--json", "--storage-dir", &store_str])
-        .output()
-        .expect("ready before");
-    let before_json =
-        json::parse(&String::from_utf8_lossy(&before_ready.stdout)).expect("parse ready");
+    let before_json = cli_json(&repo.dir, &["ready", "--json", "--storage-dir", &store_str]);
     assert!(
         str_field(&before_json, "summary").contains("before Stele 2.6"),
         "{}",
@@ -303,31 +382,56 @@ fn pre_2_6_store_auto_rebuilds_on_first_lookup() {
     let (reply, err) = srv.call("find_definition", r#"{"symbol":"legacy_format_sym"}"#);
     assert!(!err, "{}", json::to_string(&reply));
     assert_eq!(int_field(&reply, "count"), 1, "{}", json::to_string(&reply));
-    assert!(
-        !str_field(&reply, "index_refreshed").is_empty(),
-        "{}",
-        json::to_string(&reply)
-    );
+    assert!(!str_field(&reply, "index_refreshed").is_empty());
     assert!(summary_path.is_file(), "summary.json must be recreated");
 
-    let after_ready = Command::new(BINARY)
-        .current_dir(&repo.dir)
-        .args(["ready", "--json", "--storage-dir", &store_str])
-        .output()
-        .expect("ready after");
-    let after_json =
-        json::parse(&String::from_utf8_lossy(&after_ready.stdout)).expect("parse ready");
-    assert_eq!(
-        int_field(&after_json, "behind_commits"),
-        0,
-        "{}",
-        json::to_string(&after_json)
-    );
-    assert!(
-        str_field(&after_json, "analysed_at").starts_with("20"),
-        "{}",
-        json::to_string(&after_json)
-    );
+    let after_json = cli_json(&repo.dir, &["ready", "--json", "--storage-dir", &store_str]);
+    assert_eq!(int_field(&after_json, "behind_commits"), 0);
+    assert!(str_field(&after_json, "analysed_at").starts_with("20"));
+}
+
+#[test]
+fn failed_behind_head_refresh_keeps_reporting_behind_across_calls() {
+    let repo = TempDir::new("failed-save");
+    let store = TempDir::new("failed-save-store");
+    init_git_repo(&repo.dir);
+    repo.write("src/lib.rs", "pub fn old_sym() -> u32 { 1 }\n");
+    git(&repo.dir, &["add", "."]);
+    git(&repo.dir, &["commit", "-q", "-m", "c1"]);
+
+    let store_str = store.dir.display().to_string();
+    cli_json(&repo.dir, &["index", "src", "--storage-dir", &store_str]);
+
+    // Advance HEAD by 1 commit, then block snapshot.json.tmp with a directory
+    // so Store::save fails on refresh.
+    repo.write("src/new.rs", "pub fn new_sym() -> u32 { 2 }\n");
+    git(&repo.dir, &["add", "."]);
+    git(&repo.dir, &["commit", "-q", "-m", "c2"]);
+    let blocker = store.dir.join("store/snapshot.json.tmp");
+    fs::create_dir_all(&blocker).expect("create blocker dir");
+
+    let mut srv = McpServer::start(&repo.dir, &[("STELE_CONTEXT_STORAGE_DIR", &store_str)]);
+    for attempt in 1..=2 {
+        let (reply, err) = srv.call("find_definition", r#"{"symbol":"old_sym"}"#);
+        assert!(!err, "call {attempt}: {}", json::to_string(&reply));
+        assert!(
+            get(&reply, "index_behind").is_some(),
+            "call {attempt} missing index_behind: {}",
+            json::to_string(&reply)
+        );
+        assert_eq!(
+            int_field(&reply, "behind_commits"),
+            1,
+            "call {attempt}: {}",
+            json::to_string(&reply)
+        );
+        assert!(
+            str_field(&reply, "analysed_at").starts_with("20"),
+            "call {attempt}: {}",
+            json::to_string(&reply)
+        );
+    }
+    let _ = fs::remove_dir_all(&blocker);
 }
 
 #[test]

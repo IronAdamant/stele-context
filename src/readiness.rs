@@ -137,6 +137,13 @@ pub(crate) fn short(commit: &str) -> &str {
 
 /// The state of the store under `storage` for the project at `project`.
 pub fn of_storage(storage: &Path, project: &Path, hints: &Hints) -> Ready {
+    let opted_in = crate::engine::Engine::is_opted_in(project, None);
+    of_storage_with(storage, project, hints, opted_in)
+}
+
+/// `of_storage` with explicit opt-in status (matching `Engine::is_opted_in`
+/// when `--storage-dir` or `STELE_CONTEXT_STORAGE_DIR` is supplied).
+pub fn of_storage_with(storage: &Path, project: &Path, hints: &Hints, opted_in: bool) -> Ready {
     let now = progress::now_secs();
     if let Some(ready) = building(storage, hints, now) {
         return ready;
@@ -144,11 +151,7 @@ pub fn of_storage(storage: &Path, project: &Path, hints: &Hints) -> Ready {
     let store = storage.join("store");
     let snapshot = store.join("snapshot.json");
     if !snapshot.is_file() {
-        // The first lookup builds the index only where the project opted
-        // in (`Engine::is_opted_in`); elsewhere a lookup says `not_indexed`.
-        let builds = project.join(".stele-context.toml").is_file()
-            || std::env::var_os("STELE_CONTEXT_STORAGE_DIR").is_some_and(|dir| !dir.is_empty());
-        let summary = if builds {
+        let summary = if opted_in {
             "No index yet; the first lookup builds it (or run the fix)."
         } else {
             "No index yet; run the fix (or add .stele-context.toml, and the first lookup builds it)."
@@ -394,9 +397,10 @@ pub fn cli(storage_flag: Option<&Path>, as_json: bool) -> crate::contract::Respo
     let hints = Hints::current(root.as_deref().unwrap_or(&cwd));
     // 2.7: a linked git worktree without an index of its own is answered
     // from the main checkout's index plus an overlay of the worktree.
+    let opted_in = crate::engine::Engine::is_opted_in(&cwd, storage_flag);
     let ready = match crate::engine::overlay::auto_worktree(&cwd, storage_flag) {
         Some((main, _)) => of_worktree(&main, &hints),
-        None => of_storage(&storage, &root.unwrap_or(cwd), &hints),
+        None => of_storage_with(&storage, &root.unwrap_or(cwd), &hints, opted_in),
     };
     if as_json {
         Response::text(0, &json::to_string(&ready.to_json()))

@@ -18,7 +18,7 @@ Stele Context is the suite's **local, persistent code index, hybrid retrieval en
 | `src/cli.rs`, `src/doctor.rs` | CLI parsing/dispatch (`--human` for text; JSON by default), `ready --json`, `doctor` |
 | `src/root.rs`, `src/walk.rs`, `src/gitignore.rs`, `src/config.rs` | Project root detection (`.git` / `.stele-context.toml`), `.git/info/exclude` registration, `git_readonly()` (`--no-optional-locks` + `GIT_OPTIONAL_LOCKS=0`), file walking |
 | `src/engine/mod.rs`, `ops.rs`, `query.rs`, `vocab.rs` | Indexing, detection, hybrid `query`, vocabulary-grounded expansion (`vocab.rs`), search trail outcomes, bidirectional `impact_radius`, `coupling(mode="co_consumers")` |
-| `src/engine/fresh.rs`, `overlay.rs`, `gitindex.rs`, `references.rs`, `migrate.rs` | Automatic HEAD + folder mtime/size freshness check, worktree in-memory overlay, `.git/index` reader, reference lookup & `named_in`, 1.5 SQLite migration |
+| `src/engine/fresh.rs`, `overlay.rs`, `gitindex.rs`, `references.rs` | Automatic HEAD + folder mtime/size freshness check, worktree in-memory overlay, `.git/index` reader, reference lookup & `named_in` |
 | `src/chunk/` | Definition-aware chunking, neighbor merging, 128-dim deterministic signatures |
 | `src/search/` | BM25 (`bm25.rs`, `bm25_cache.rs`), stemmer (`stem.rs`), HNSW (`hnsw.rs`, strict 128-dim finite validation) |
 | `src/store/` | Native JSON + binary caches under `.stele-context/store/` (`snapshot.json`, `signatures.bin`, `bm25.bin`, `summary.json`, `job.json`), std-only zlib (`zlib.rs`) |
@@ -27,7 +27,7 @@ Stele Context is the suite's **local, persistent code index, hybrid retrieval en
 | `src/mcp/` | Newline JSON-RPC stdio server (`mod.rs`), embedded catalogs (`tools_lite.json` 26, `tools_standard.json` 44, `tools_full.json` 62 in `catalog.rs`), `AGENTS.md`/`GEMINI.md` tool groups (`groups.rs`) |
 | `src/locks.rs`, `src/http_serve.rs` | Cross-worktree advisory locks (`<git-common-dir>/stele-context/coordination.json`), local HTTP server |
 | `src/bin/stele-bench/` | B1 fixed speed floor (`bench/baseline/summary.json`) and PR benchmark gate (not shipped in release) |
-| `tests/doc_and_hygiene_parity.rs`, `tests/section2_evolution.rs`, `tests/no_python_reference.rs`, `tests/tool_groups.rs` | Automated regression guards for zero-deps, git lock hygiene, `#190` doc parity, Section 2 features, Python prohibition, and `agent-tools` switching |
+| `tests/doc_and_hygiene_parity.rs`, `tests/section2_evolution.rs`, `tests/round6.rs`, `tests/no_python_reference.rs`, `tests/tool_groups.rs` | Automated regression guards for zero-deps, git lock hygiene, `#190` doc parity, symbol/search/worktree behavior, Python prohibition, and `agent-tools` switching |
 | `parity/fixtures/`, `parity/goldens/` | Multi-language chunk/symbol/media golden fixtures checked by `cargo test` |
 
 Additional reference docs: [docs/architecture.md](docs/architecture.md), [docs/philosophy.md](docs/philosophy.md), [docs/agent-workflow.md](docs/agent-workflow.md), [COMPLETE_PROJECT_DOCUMENTATION.md](COMPLETE_PROJECT_DOCUMENTATION.md).
@@ -45,7 +45,7 @@ Additional reference docs: [docs/architecture.md](docs/architecture.md), [docs/p
    - `docs/architecture.md` MUST document the Rust 2.x native store and never mention retired 1.x Python/SQLite internals.
 6. **JSON native store & mtime+size fast path:** Index state is JSON (`snapshot.json`) plus rebuildable caches (`signatures.bin`, `bm25.bin`). Unchanged files skip full reads via size+mtime.
 
-## Section 2 (`v2.8.0`) features & schemas
+## v2.8.0 features & schemas
 
 - **Vocabulary-grounded query expansion (`#161`, `src/engine/vocab.rs`):** `query` expands natural-language / split-identifier terms strictly against verified symbol definitions in `snapshot.json`, returning `expanded_terms` and honoring `path_prefix`. Ungrounded queries never hallucinate synonyms and return plain zero-matches.
 - **Persisted search trail outcomes (`#162`):** `get_search_history` accepts optional `pattern`, `outcome` (`"useful_hub"` | `"dead_end"` | `"corrected"`), and `note` to tag `State.search_log` rows in `snapshot.json`. `query` surfaces matching `prior_outcomes` and `trail_warning` (for exact `dead_end` trails). CLI equivalents: `stele-context search-history` and `stele-context session-reads`.

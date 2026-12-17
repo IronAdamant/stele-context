@@ -286,7 +286,9 @@ impl Engine {
                     "refresh", &paths, budget, None,
                 )));
             }
-            let result = self.index(&paths, false);
+            // Pre-2.6 stores (missing summary.json) force a full re-index so
+            // unchanged mtime/size files still re-extract symbols and metadata.
+            let result = self.index(&paths, drift.old_format);
             self.progress = earlier;
             let result = result?;
             indexed = count(&result, "indexed");

@@ -102,7 +102,7 @@ These match 1.5.2. Chunks, symbols and media are checked against the recorded go
 | PDF text | Literal and hex strings in stream order, one chunk per page with text, adjacent pages merged with 1.5.2's rule; blank pages keep their page slot. A file that does not start with `%PDF` is one `pdf bytes N` chunk. | PyMuPDF text with its layout and reading order |
 | Regex | `regex=true` rejects lookaround and backreferences (`regex_lookaround`, `regex_backreference`) | Python `re` runs them |
 | Store | JSON under `<storage>/store/` (`snapshot.json`, `journal.jsonl`, `signatures.bin`, `bm25.bin`); cross-worktree locks in `<git-common-dir>/stele-context/coordination.json` | SQLite `stele_context.db`, `indices/`, `coordination.db` |
-| Old databases | `migrate`, or opening a storage directory that only has `stele_context.db`, copies documents, chunks, symbols, edges, annotations, sessions, chunk history and conflicts into the JSON store. The original file is not written. `doctor` says so. | n/a |
+| Old databases | Automatic migration from 1.5 SQLite databases was removed; re-index with `stele-context index` to create a native JSON store. | n/a |
 | Hybrid search | Exact cosine against every signature up to 4096 chunks, the greedy graph walk above that | HNSW search |
 
 ## Not supported
@@ -110,7 +110,7 @@ These match 1.5.2. Chunks, symbols and media are checked against the recorded go
 | Item | Notes |
 | --- | --- |
 | Extras | No `mcp`, `tree-sitter`, `image`, `pdf`, `audio`, `video`, `performance` or `all` extras, and no tree-sitter chunking: boundaries are 1.5.2's regex path. A 1.5 index built with tree-sitter or numpy can differ; re-index. |
-| SQLite artefacts | `stele_context.db` is not opened for index or search (only copied), `indices/` and `coordination.db` are not read, embeddings, `agent_signature` blobs, the operation log and search history are not imported. |
+| SQLite artefacts | 1.5 SQLite files (`stele_context.db`, `indices/`, `coordination.db`) are not read or migrated; re-index with `stele-context index`. |
 | `release` | The 1.5 PyPI release helper is not in this binary. |
 | `environment_check` | Flags stale `__pycache__` and `*.egg-info` against `pyproject.toml`; it does not walk `importlib.metadata`, so editable-install checks are not done. |
 | `expected_versions` on index | Accepted and ignored. |
