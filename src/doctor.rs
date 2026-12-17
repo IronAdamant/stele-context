@@ -41,33 +41,10 @@ pub fn report(storage_flag: Option<&Path>, human: bool) -> Response {
             );
         }
     };
-    let legacy = storage.join("stele_context.db").is_file();
     let snapshot_path = storage.join("store").join("snapshot.json");
-    if legacy && !snapshot_path.is_file() {
-        let _ = crate::engine::Engine::open_at(cwd.clone(), storage.clone());
-    }
     let native = snapshot_path.is_file();
     let parsed = read_snapshot(&snapshot_path);
     let mut steps: Vec<String> = Vec::new();
-    let migrated = storage.join("store").join("migrated-from.txt").is_file();
-    let migrate_error = fs::read_to_string(storage.join("store").join("migrate-error.txt")).ok();
-    if let Some(err) = migrate_error.as_ref() {
-        steps.push(format!(
-            "migrate failed and the original stele_context.db was not modified: {err}"
-        ));
-    } else if legacy && migrated {
-        steps.push(
-            "A Python 1.5.x stele_context.db was copied into the native store. The original database was not modified.".to_string(),
-        );
-    } else if legacy && native {
-        steps.push(
-            "A Python 1.5.x stele_context.db is present and was left untouched because a native store already has documents.".to_string(),
-        );
-    } else if legacy {
-        steps.push(
-            "A Python 1.5.x stele_context.db is present. Opening the store copies it into snapshot.json. The original database is not modified.".to_string(),
-        );
-    }
     if native && parsed.error.is_none() {
         steps.push("A native store is present. snapshot.json parsed.".to_string());
     } else if parsed.error.is_some() {
@@ -91,10 +68,9 @@ pub fn report(storage_flag: Option<&Path>, human: bool) -> Response {
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "(none)".to_string());
         let text = format!(
-            "stele-context {VERSION} (rust)\nproject root: {root}\nstorage: {}\nnative store: {}\nlegacy sqlite: {}\n{}",
+            "stele-context {VERSION} (rust)\nproject root: {root}\nstorage: {}\nnative store: {}\n{}",
             storage.display(),
             if native { "yes" } else { "no" },
-            if legacy { "yes" } else { "no" },
             steps.join("\n"),
         );
         return Response::text(0, &text);
@@ -112,9 +88,7 @@ pub fn report(storage_flag: Option<&Path>, human: bool) -> Response {
         ("storage_dir", Value::string(storage.display().to_string())),
         ("config_loaded", Value::Bool(config.loaded)),
         ("native_store_present", Value::Bool(native)),
-        ("legacy_sqlite_present", Value::Bool(legacy)),
         ("stele_version", Value::string(VERSION)),
-        ("python", crate::engine::host_python()),
         ("document_count", Value::Int(parsed.documents)),
         ("chunk_count", Value::Int(parsed.chunks)),
         ("index_health", parsed.index_health(&storage)),
@@ -342,10 +316,7 @@ impl ParsedStore {
                 "database_size_bytes",
                 Value::Int((snapshot + journal + sigs) as i64),
             ),
-            (
-                "wal_size_bytes",
-                Value::Int(file_len(&storage.join("stele_context.db-wal")) as i64),
-            ),
+            ("wal_size_bytes", Value::Int(0)),
             ("wal_autocheckpoint", Value::Null),
             ("busy_timeout_ms", Value::Null),
             ("recent_operations_1h", Value::Int(0)),

@@ -2,15 +2,11 @@
 //!
 //! The snapshot is the readable state. The journal records each successful
 //! mutation. A crash while writing the temp snapshot leaves the previous
-//! snapshot in place. The legacy SQLite file is not opened by the snapshot
-//! loader. `sqlite` reads a 1.5 database when `migrate` asks it to.
+//! snapshot in place.
 
-mod sqlite;
 mod zlib;
 
 pub(crate) use zlib::compress;
-
-pub use sqlite::{blob as sql_blob, number as sql_number, text as sql_text, SqliteDb};
 
 use crate::json::{self, Value};
 use std::fs::{self, File};
@@ -270,16 +266,20 @@ pub struct Store {
 }
 
 impl Store {
-    /// True when a native snapshot or legacy 1.5 SQLite store already exists
-    /// under `storage`. Never creates any file or directory (#153).
+    /// True when a native snapshot already exists under `storage`.
+    /// Never creates any file or directory (#153).
     pub fn exists_on_disk(storage: &Path) -> bool {
         storage.join("store").join("snapshot.json").is_file()
-            || storage.join("stele_context.db").is_file()
     }
 
     /// True when this store is purely in-memory and must not touch disk.
     pub fn is_ephemeral(&self) -> bool {
         self.ephemeral
+    }
+
+    /// True when `summary.json` (written since Stele 2.6) is on disk.
+    pub fn has_summary(&self) -> bool {
+        self.dir.join(SUMMARY_FILE).is_file()
     }
 
     pub fn open(storage: &Path) -> Result<Store, String> {
@@ -518,11 +518,6 @@ impl Store {
             }
         }
         Ok(rows)
-    }
-
-    pub fn legacy_db(&self) -> Option<PathBuf> {
-        let path = self.dir.parent()?.join("stele_context.db");
-        path.is_file().then_some(path)
     }
 }
 

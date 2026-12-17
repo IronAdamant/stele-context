@@ -300,6 +300,10 @@ fn impact_radius_honors_all_three_directions() {
         "src/top.rs",
         "pub fn top_caller() -> u32 {\n    middle_step()\n}\n",
     );
+    repo.write(
+        "src/sibling.rs",
+        "pub fn sibling_user() -> u32 {\n    core_leaf()\n}\n",
+    );
 
     let mut srv = McpServer::start(&repo.dir, "lite");
     srv.ok_call("index", r#"{"paths":["src"]}"#);
@@ -334,6 +338,15 @@ fn impact_radius_honors_all_three_directions() {
     assert_eq!(field_str(&both, "direction"), "both");
     assert!(
         both_text.contains("top.rs") && both_text.contains("leaf.rs"),
+        "{both_text}"
+    );
+    // `both` is the union of the two walks: `sibling` uses the same leaf,
+    // so a walk that turns around at the leaf reached it (2.8 did); it is
+    // neither a dependent nor a dependency of middle_step.
+    assert!(!both_text.contains("sibling.rs"), "{both_text}");
+    assert_eq!(
+        get(&both, "affected_files"),
+        Some(&Value::Int(2)),
         "{both_text}"
     );
 

@@ -31,6 +31,11 @@ const BANNED: &[&str] = &[
     concat!("python3", " -"),
     concat!("python", " -m"),
     concat!("python", " -c"),
+    concat!("legacy_sqlite", "_present"),
+    concat!("py", "ver"),
+    concat!("stele_context", ".db"),
+    concat!("\"migrate\"", " =>"),
+    concat!("Copy a 1.5 ", "SQLite"),
 ];
 
 /// Directories that run code: CI, the benchmark tool, tests, scripts and the
@@ -166,12 +171,84 @@ fn no_file_points_at_the_deleted_python_legacy_branch() {
 }
 
 #[test]
+fn no_legacy_files_docs_help_or_doctor_keys() {
+    let base = root();
+    for removed in [
+        concat!("src/py", "ver.rs"),
+        concat!("src/engine/mig", "rate.rs"),
+        concat!("src/store/sql", "ite.rs"),
+    ] {
+        assert!(
+            !base.join(removed).exists(),
+            "legacy file {removed} must stay removed"
+        );
+    }
+    let arch =
+        fs::read_to_string(base.join("docs/architecture.md")).expect("read docs/architecture.md");
+    let lower = arch.to_ascii_lowercase();
+    assert!(
+        !lower.contains(concat!("py", "pi")),
+        "docs/architecture.md must not mention the old package index"
+    );
+    assert!(
+        !lower.contains(concat!("1.5 ", "migration")),
+        "docs/architecture.md must not describe legacy migration"
+    );
+
+    let bin = env!("CARGO_BIN_EXE_stele-context");
+    let help = std::process::Command::new(bin)
+        .arg("--help")
+        .output()
+        .expect("run stele-context --help");
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        !help_text.contains(concat!("  mig", "rate ")),
+        "CLI help must not list legacy migrate command:\n{help_text}"
+    );
+    assert!(
+        !help_text.contains("1.5"),
+        "CLI help must not mention 1.5:\n{help_text}"
+    );
+
+    let store = std::env::temp_dir().join(format!("stele-nolegacy-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&store);
+    let doc = std::process::Command::new(bin)
+        .args(["doctor", "--storage-dir"])
+        .arg(&store)
+        .output()
+        .expect("run stele-context doctor");
+    let doc_text = String::from_utf8_lossy(&doc.stdout);
+    assert!(
+        !doc_text.contains("\"python\""),
+        "CLI doctor must not emit a python key:\n{doc_text}"
+    );
+    assert!(
+        !doc_text.contains(concat!("\"legacy_sqlite", "_present\"")),
+        "CLI doctor must not emit legacy sqlite key:\n{doc_text}"
+    );
+
+    let engine = stele_context::engine::Engine::open_memory(base.clone(), Some(&store))
+        .expect("open memory engine");
+    let mcp_doc = stele_context::json::to_string(&engine.doctor_snapshot());
+    assert!(
+        !mcp_doc.contains("\"python\""),
+        "MCP doctor must not emit a python key:\n{mcp_doc}"
+    );
+    let _ = fs::remove_dir_all(&store);
+}
+
+#[test]
 fn the_check_catches_what_it_is_for() {
     let samples = [
         concat!("python3", " -m pi", "p install x"),
         concat!("        let out = Command", "::new(\"python3\")"),
         "  python script.py",
         concat!("from ", "stele_context", ".engine import Stele"),
+        concat!("(\"legacy_sqlite", "_present\", Value::Bool(false))"),
+        concat!("pub mod py", "ver;"),
+        concat!("let db = storage.join(\"stele_context", ".db\");"),
+        concat!("\"migrate\"", " => engine.go(),"),
+        concat!("  Copy a 1.5 ", "SQLite store"),
     ];
     for sample in samples {
         let files = vec![("sample".to_string(), sample.to_string())];
@@ -180,8 +257,6 @@ fn the_check_catches_what_it_is_for() {
     let allowed = [
         "fn every_use_of_a_python_class_is_a_reference() {",
         "        \"py\" | \"pyw\" | \"pyx\" | \"pyi\" => \"python\",",
-        "    let db = storage.join(\"stele_context.db\");",
-        "        for name in [\"python3\", \"python\"] {",
     ];
     for sample in allowed {
         let files = vec![("sample".to_string(), sample.to_string())];

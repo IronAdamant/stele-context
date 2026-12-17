@@ -48,7 +48,7 @@ fn usage(hints: &hints::Hints) -> String {
                 .to_string(),
         );
     }
-    parts.push("The first lookup on an empty index starts building it; a lookup on an index behind HEAD or the files on disk refreshes it first (index_refreshed). Use grep for other text and for files outside the index.".to_string());
+    parts.push("When the project has .stele-context.toml or a set storage folder, the first lookup builds the index; later lookups refresh it when HEAD or files change (index_refreshed). Use grep for other text and for files outside the index.".to_string());
     if hints.offers("find_definition") {
         parts.push("In a git worktree pass worktree_root=<its absolute path> to read tools, or start the server with STELE_WORKTREE_ROOT.".to_string());
     }
@@ -197,7 +197,6 @@ pub fn serve_with(storage: Option<&std::path::Path>) -> Response {
                 None
             };
             let _ = sender.send(opened);
-            let _ = crate::pyver::host_version();
         })
         .is_ok();
     let agent = format!("stele-context-mcp-{}", std::process::id());
@@ -297,8 +296,12 @@ pub fn serve_with(storage: Option<&std::path::Path>) -> Response {
                             base.release_store();
                         }
                     }
-                    match base.as_mut() {
-                        Some(main) => {
+                    // A refresh job of the main index holds its store: say
+                    // "building" instead of waiting for the whole job.
+                    let busy = busy_answer(&name, &mut jobs, base.as_ref());
+                    match (base.as_mut(), busy) {
+                        (Some(_), Some(busy)) => busy,
+                        (Some(main), None) => {
                             let held = main.reacquire_store();
                             let result = match held {
                                 Err(message) => tool_result(
@@ -319,7 +322,7 @@ pub fn serve_with(storage: Option<&std::path::Path>) -> Response {
                             main.release_store();
                             result
                         }
-                        None => tool_result(
+                        (None, _) => tool_result(
                             "{\"ok\":false,\"error\":{\"code\":\"storage\",\"message\":\"store did not open\"}}",
                             true,
                         ),
@@ -946,12 +949,16 @@ fn building_answer_with(
     hints: &hints::Hints,
     extra: Vec<(&str, Value)>,
 ) -> Value {
+    let about = line
+        .split_once("about ")
+        .and_then(|(_, rest)| rest.strip_suffix(" left"))
+        .unwrap_or("a few seconds");
+    let tool_name = hints.name(tool);
     let mut pairs = vec![
             (
                 "error",
                 Value::string(format!(
-                    "The index is being built (job {job}: {line}), so {} cannot answer yet; an answer now would miss files.",
-                    hints.name(tool)
+                    "started: about {about}; ask again with {tool_name} (job {job}: {line}; {tool_name} cannot answer yet because an answer now would miss files)."
                 )),
             ),
             ("status", Value::string("building")),
@@ -959,9 +966,8 @@ fn building_answer_with(
             (
                 "next",
                 Value::string(format!(
-                    "{} job_id=\"{job}\" waits until it ends (call it once); then call {} again.",
+                    "{} job_id=\"{job}\" waits until it ends (call it once); then call {tool_name} again.",
                     hints.name("job_status"),
-                    hints.name(tool)
                 )),
             ),
     ];
@@ -1096,11 +1102,20 @@ fn prepare_lookup(
             }
         };
     }
-    if in_worktree {
-        // The overlay re-checks the worktree's files on every call.
-        return Ok(Prepared::default());
-    }
+    // 2.9: a worktree call first brings the main checkout's index up to
+    // date too (2.7 skipped it, so an index that only worktrees used never
+    // caught up); the overlay then re-checks the worktree's own files, and
+    // stays small.
     let mut prepared = refresh_before_lookup(engine, name, jobs, &hints)?;
+    if in_worktree {
+        if prepared.behind.is_some() {
+            prepared.refreshed = None;
+        }
+        if let Some(note) = prepared.refreshed.take() {
+            prepared.refreshed = Some(format!("Main checkout's index: {note}"));
+        }
+        return Ok(prepared);
+    }
     let uncovered: Vec<&String> = asked
         .iter()
         .filter(|path| !engine.covers(path) && project.join(path).exists())

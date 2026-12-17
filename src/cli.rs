@@ -317,8 +317,9 @@ impl Parsed {
             );
         }
         // 2.7: a lookup on the main index first brings it up to date with
-        // HEAD and the files on disk (`engine::fresh`).
-        let prepared = if worktree.is_none() && lookup {
+        // HEAD and the files on disk (`engine::fresh`); 2.9: so does one in
+        // a worktree, before the overlay re-checks the worktree's files.
+        let prepared = if lookup {
             let drift = checked.unwrap_or_else(|| engine.drift());
             engine.refresh_for(drift, |paths| {
                 format!("stele-context index {}", paths.join(" "))
@@ -473,7 +474,6 @@ impl Parsed {
                 }
                 engine.clear()
             }
-            "migrate" => engine.migrate(),
             "search" => {
                 // 1.5.2 `cmd_search`: --compact, --max-result-tokens or
                 // --meta return {results, meta}.
@@ -952,14 +952,14 @@ Usage:
   stele-context [--storage-dir DIR] [--human] <command>
 
 Commands:
-  doctor              Health, storage, and whether a legacy store is present
+  doctor              Health, storage, and index status
   ready [--json]      Is the index ready: one line (state, summary, the fix)
   index [PATH...]     Chunk and store files. Unchanged files are skipped
   remove PATH         Drop one document from the store
   detect              Compare mtime and size. New files are listed
   stats               Document, chunk, and symbol counts
   map                 One row per indexed file
-  project-brief       The same counts, for the 1.5 command name
+  project-brief       Document, chunk, and symbol counts (alias of stats)
   search QUERY        Keyword search. --search-mode hybrid blends cosine
   search-text PATTERN Linear-time search. Lookaround is rejected
   agent-grep PATTERN  The same search, recorded when --session-id is set
@@ -975,7 +975,6 @@ Commands:
   coupling PATH
   enrichment-plan     Chunks that still need a summary
   history             Journal of store mutations
-  migrate             Copy a 1.5 SQLite store. The original is not modified
   init                Write .stele-context.toml
   serve               GET /tools, GET /health, POST /call on --port (9876)
   serve-mcp           Speak MCP on stdin

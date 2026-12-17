@@ -1443,29 +1443,50 @@ impl Engine {
                 ("chunks", Value::Array(Vec::new())),
             ]);
         }
-        let follow_dependents = direction == "dependents" || direction == "both";
-        let follow_dependencies = direction == "dependencies" || direction == "both";
-        let seed_set: HashSet<String> = seeds.iter().cloned().collect();
-        let mut queue: VecDeque<(String, usize)> =
-            seeds.into_iter().map(|id| (id, 0usize)).collect();
-        let mut seen = HashSet::new();
-        let mut by_file: HashMap<String, (i64, usize, usize)> = HashMap::new();
-        let mut depth_counts: HashMap<usize, i64> = HashMap::new();
-        while let Some((id, hop)) = queue.pop_front() {
-            if hop > depth || !seen.insert(id.clone()) {
-                continue;
-            }
-            if hop < depth {
-                for edge in &self.store.state.edges {
-                    if follow_dependents && edge.target == id {
-                        queue.push_back((edge.source.clone(), hop + 1));
-                    }
-                    if follow_dependencies && edge.source == id {
-                        queue.push_back((edge.target.clone(), hop + 1));
+        // One breadth-first walk along one direction: chunk id -> fewest
+        // hops from a seed. `both` is the union of the two walks (each chunk
+        // at its nearer distance), not a walk that may turn around midway:
+        // that one reached the dependents of a dependency, which neither
+        // question asks about.
+        let walk = |dependents: bool| -> HashMap<String, usize> {
+            let mut queue: VecDeque<(String, usize)> =
+                seeds.iter().map(|id| (id.clone(), 0usize)).collect();
+            let mut reached: HashMap<String, usize> = HashMap::new();
+            while let Some((id, hop)) = queue.pop_front() {
+                if hop > depth || reached.contains_key(&id) {
+                    continue;
+                }
+                if hop < depth {
+                    for edge in &self.store.state.edges {
+                        if dependents && edge.target == id {
+                            queue.push_back((edge.source.clone(), hop + 1));
+                        }
+                        if !dependents && edge.source == id {
+                            queue.push_back((edge.target.clone(), hop + 1));
+                        }
                     }
                 }
+                reached.insert(id, hop);
             }
-            if seed_set.contains(&id) && hop == 0 {
+            reached
+        };
+        let mut reached = if direction == "dependencies" {
+            walk(false)
+        } else {
+            walk(true)
+        };
+        if direction == "both" {
+            for (id, hop) in walk(false) {
+                let slot = reached.entry(id).or_insert(hop);
+                *slot = (*slot).min(hop);
+            }
+        }
+        let mut reached: Vec<(String, usize)> = reached.into_iter().collect();
+        reached.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+        let mut by_file: HashMap<String, (i64, usize, usize)> = HashMap::new();
+        let mut depth_counts: HashMap<usize, i64> = HashMap::new();
+        for (id, hop) in reached {
+            if hop == 0 {
                 continue;
             }
             let Some(path) = chunk_path(&self.store.state, &id) else {

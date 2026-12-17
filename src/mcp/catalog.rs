@@ -8,7 +8,7 @@
 
 /// One line per tool: what it is for and, where it matters, its default.
 const DESCRIPTIONS: &[(&str, &str)] = &[
-    ("index", "Build the index or add folders (default: source folders; unchanged skipped). Lookups refresh it themselves. waitSeconds returns early with job_id."),
+    ("index", "Build the index or add folders (default: source folders; unchanged skipped). Not needed when the project has .stele-context.toml or a set storage folder: the first lookup builds it, later ones refresh it. waitSeconds returns early with job_id."),
     ("job_status", "Wait for an index job (waitSeconds=0: progress now). Call once, do not poll."),
     ("remove", "Drop a file from the index."),
     ("detect_changes", "What changed since the last index? Lists and re-indexes modified, new and removed files."),

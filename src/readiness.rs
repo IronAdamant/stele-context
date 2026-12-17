@@ -23,9 +23,24 @@ pub struct Ready {
     pub state: String,
     pub summary: String,
     pub fix: Option<String>,
+    /// Commits HEAD has that the index was not built from (0: current;
+    /// None: unknown, no commit recorded, or not a git checkout).
+    pub behind_commits: Option<i64>,
+    /// When the index was last written, UTC (`2026-12-17T18:40:00Z`).
+    pub analysed_at: Option<String>,
 }
 
 impl Ready {
+    fn plain(state: &str, summary: String, fix: Option<String>) -> Ready {
+        Ready {
+            state: state.to_string(),
+            summary,
+            fix,
+            behind_commits: None,
+            analysed_at: None,
+        }
+    }
+
     pub fn ready(&self) -> bool {
         self.state == "ready"
     }
@@ -41,8 +56,41 @@ impl Ready {
                 "fix",
                 self.fix.clone().map(Value::String).unwrap_or(Value::Null),
             ),
+            (
+                "behind_commits",
+                self.behind_commits.map(Value::Int).unwrap_or(Value::Null),
+            ),
+            (
+                "analysed_at",
+                self.analysed_at
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            ),
         ])
     }
+}
+
+/// Seconds since 1970 as UTC, `2026-12-17T18:40:05Z`.
+pub(crate) fn iso_utc(secs: f64) -> String {
+    let secs = secs.max(0.0) as i64;
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Days to a civil date (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
 }
 
 /// What the store holds, from summary.json or a loaded engine.
@@ -94,24 +142,22 @@ pub fn of_storage(storage: &Path, project: &Path, hints: &Hints) -> Ready {
         return ready;
     }
     let store = storage.join("store");
-    if let Ok(cause) = fs::read_to_string(store.join("migrate-error.txt")) {
-        return Ready {
-            state: "damaged".to_string(),
-            summary: clip(&format!(
-                "copying the 1.5 SQLite store failed: {}",
-                cause.trim()
-            )),
-            fix: Some(hints.index_call(&progress::source_folders(project))),
-        };
-    }
     let snapshot = store.join("snapshot.json");
     if !snapshot.is_file() {
-        return Ready {
-            state: "missing".to_string(),
-            summary: "No index yet; the first lookup starts building it, or run the fix."
-                .to_string(),
-            fix: Some(hints.index_call(&progress::source_folders(project))),
+        // The first lookup builds the index only where the project opted
+        // in (`Engine::is_opted_in`); elsewhere a lookup says `not_indexed`.
+        let builds = project.join(".stele-context.toml").is_file()
+            || std::env::var_os("STELE_CONTEXT_STORAGE_DIR").is_some_and(|dir| !dir.is_empty());
+        let summary = if builds {
+            "No index yet; the first lookup builds it (or run the fix)."
+        } else {
+            "No index yet; run the fix (or add .stele-context.toml, and the first lookup builds it)."
         };
+        return Ready::plain(
+            "missing",
+            summary.to_string(),
+            Some(hints.index_call(&progress::source_folders(project))),
+        );
     }
     let counts = match fs::read_to_string(store.join(crate::store::SUMMARY_FILE))
         .ok()
@@ -122,19 +168,35 @@ pub fn of_storage(storage: &Path, project: &Path, hints: &Hints) -> Ready {
             // A store written before 2.6 has no summary.json: the snapshot's
             // first bytes tell empty from not.
             Some(0) => Counts::from_summary(&Value::Null),
-            Some(_) => return Ready {
-                state: "ready".to_string(),
-                summary:
-                    "Index present (written before Stele 2.6; counts appear after the next index)."
-                        .to_string(),
-                fix: None,
-            },
-            None => {
+            Some(_) => {
+                // It records no commit, so how far behind it is cannot be
+                // told; the next lookup indexes its folders again (unchanged
+                // files skipped) and records HEAD.
+                let written = fs::metadata(&snapshot)
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|at| at.as_secs_f64());
+                let when = written
+                    .map(|at| format!(", written {} ago", ago(now - at)))
+                    .unwrap_or_default();
                 return Ready {
-                    state: "damaged".to_string(),
-                    summary: "snapshot.json does not start like a Stele store".to_string(),
-                    fix: Some(hints.index_call(&progress::source_folders(project))),
-                }
+                    analysed_at: written.map(iso_utc),
+                    ..Ready::plain(
+                        "ready",
+                        clip(&format!(
+                            "Index in the format before Stele 2.6{when}, no commit recorded: the next lookup brings it up to date."
+                        )),
+                        None,
+                    )
+                };
+            }
+            None => {
+                return Ready::plain(
+                    "damaged",
+                    "snapshot.json does not start like a Stele store".to_string(),
+                    Some(hints.index_call(&progress::source_folders(project))),
+                )
             }
         },
     };
@@ -164,12 +226,17 @@ pub fn of_worktree(main: &Path, hints: &Hints) -> Ready {
     let facts = counts
         .map(|counts| format!("{} documents, {} symbols", counts.documents, counts.symbols))
         .unwrap_or_else(|| "present".to_string());
+    // A lookup here first brings the main checkout's index up to date
+    // (2.9), so its age and lag are the ones that matter.
+    let lag = match base.behind_commits {
+        Some(n) if n > 0 => format!(" Main's is {n} commits behind; the next lookup refreshes it."),
+        _ => String::new(),
+    };
     Ready {
-        state: "ready".to_string(),
         summary: clip(&format!(
-            "Worktree: lookups answer from the main checkout's index ({facts}) plus the files that differ here, re-checked on every call."
+            "Worktree: lookups answer from the main checkout's index ({facts}) plus the files that differ here.{lag}"
         )),
-        fix: None,
+        ..base
     }
 }
 
@@ -194,19 +261,19 @@ fn building(storage: &Path, hints: &Hints, now: f64) -> Option<Ready> {
     } else {
         "listing files".to_string()
     };
-    Some(Ready {
-        state: "building".to_string(),
-        summary: format!(
+    Some(Ready::plain(
+        "building",
+        format!(
             "Index job {} running: {counted}, started {} ago.",
             beat.job_id,
             ago(now - beat.started_at)
         ),
-        fix: Some(format!(
+        Some(format!(
             "{} job_id=\"{}\"",
             hints.name("job_status"),
             beat.job_id
         )),
-    })
+    ))
 }
 
 fn judge(counts: &Counts, project: &Path, hints: &Hints, now: f64) -> Ready {
@@ -217,13 +284,13 @@ fn judge(counts: &Counts, project: &Path, hints: &Hints, now: f64) -> Ready {
         } else {
             folders.join(", ")
         };
-        return Ready {
-            state: "empty".to_string(),
-            summary: clip(&format!(
+        return Ready::plain(
+            "empty",
+            clip(&format!(
                 "0 documents indexed; the first lookup starts indexing {what}."
             )),
-            fix: Some(hints.index_call(&folders)),
-        };
+            Some(hints.index_call(&folders)),
+        );
     }
     let when = counts
         .indexed_at
@@ -233,32 +300,48 @@ fn judge(counts: &Counts, project: &Path, hints: &Hints, now: f64) -> Ready {
         "{} documents, {} symbols{when}",
         counts.documents, counts.symbols
     );
+    let analysed_at = counts.indexed_at.map(iso_utc);
     // 2.7: an index behind HEAD is ready. Every lookup compares the index
     // with HEAD and the files on disk and refreshes it before it answers,
     // so nothing has to be done by hand (`engine::fresh`).
     let current = crate::engine::gitindex::head_commit(project);
+    let mut behind_commits = None;
     if let Some(head) = &current {
         let behind = match &counts.head {
-            Some(built) if built != head => Some(format!(
-                " at commit {}; HEAD is now {}",
-                short(built),
-                short(head)
-            )),
+            Some(built) if built != head => {
+                behind_commits = crate::engine::fresh::commits_between(project, built, head)
+                    .map(|(_, ahead)| ahead as i64);
+                let count = behind_commits
+                    .map(|n| format!(" ({n} commit{} behind)", if n == 1 { "" } else { "s" }))
+                    .unwrap_or_default();
+                Some(format!(
+                    " at commit {}; HEAD is now {}{count}",
+                    short(built),
+                    short(head)
+                ))
+            }
             None => Some(format!("; no commit recorded, HEAD is {}", short(head))),
-            Some(_) => None,
+            Some(_) => {
+                behind_commits = Some(0);
+                None
+            }
         };
         if let Some(behind) = behind {
             return Ready {
-                state: "ready".to_string(),
-                summary: clip(&format!("{facts}{behind}: the next lookup refreshes it.")),
-                fix: None,
+                behind_commits,
+                analysed_at,
+                ..Ready::plain(
+                    "ready",
+                    clip(&format!("{facts}{behind}: the next lookup refreshes it.")),
+                    None,
+                )
             };
         }
     }
     Ready {
-        state: "ready".to_string(),
-        summary: clip(&format!("{facts}.")),
-        fix: None,
+        behind_commits,
+        analysed_at,
+        ..Ready::plain("ready", clip(&format!("{facts}.")), None)
     }
 }
 
@@ -398,7 +481,9 @@ mod tests {
             line.contains("\"ready\":true,\"state\":\"ready\",\"summary\":"),
             "{line}"
         );
-        assert!(line.ends_with(",\"fix\":null}"), "{line}");
+        assert!(line.contains("\"fix\":null"), "{line}");
+        assert!(line.contains("\"behind_commits\":null"), "{line}");
+        assert!(line.contains("\"analysed_at\":\"20"), "{line}");
         let _ = fs::remove_dir_all(&root);
     }
 

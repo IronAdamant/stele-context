@@ -1,3 +1,20 @@
+## [Unreleased]
+
+### Added
+
+- **Zero-setup first lookup for managed/opted-in stores:** When `STELE_CONTEXT_STORAGE_DIR`, `--storage-dir`, or `.stele-context.toml` is present, the first lookup builds the index automatically — inline when it completes within `STELE_FIRST_INDEX_WAIT_SECONDS`, or as a background index job answering `started: about <time>; ask again with <tool>` (`status: "building"`, `isError: true`, never an empty result). Repositories that have not opted in preserve zero-file read startup (`status: "not_indexed"`).
+- **Automatic rebuild of pre-2.6 stores:** An index written before Stele 2.6 (missing `store/summary.json` or `indexed_head`) is refreshed and upgraded automatically on the next lookup, whether or not the project is a git repository.
+- **Behind-HEAD reporting (`behind_commits`, `analysed_at`):** `ready --json` and `index_behind` answers now include `behind_commits` and UTC `analysed_at`, and lookups inside a git worktree refresh the main checkout's index before applying the worktree overlay.
+
+### Fixed
+
+- **`impact_radius` `direction="both"`:** Computes the union of the `dependents` and `dependencies` walks (taking the minimum hop distance per chunk) instead of an undirected traversal that could turn around at a dependency and reach unrelated siblings.
+- **Tool description and readiness alignment:** Aligned the `index` tool description, `initialize` instructions, `doctor` guidance, and `ready --json` summary so all agree on when the first lookup builds the index versus when explicit opt-in is required.
+
+### Removed
+
+- **Legacy 1.x Python / SQLite remnants:** Removed `src/pyver.rs` and the `python` key from `doctor`, `legacy_sqlite_present` from `doctor`, the `migrate` CLI command and its `"1.5"` help text, `src/engine/migrate.rs` and `src/store/sqlite.rs` (automatic/manual 1.5 SQLite migration), and the PyPI / legacy migration notes in `docs/architecture.md`. Extended `tests/no_python_reference.rs` to guard against their reintroduction. (Migration from a 1.5 SQLite database is no longer supported; re-index with `stele-context index`.)
+
 ## [2.8.0] - 2026-12-14
 
 ### Added

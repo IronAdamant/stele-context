@@ -119,14 +119,23 @@ impl Progress {
         self.reason.lock().ok().and_then(|slot| slot.clone())
     }
 
-    /// "340/1017 files, 52 s".
+    /// "340/1017 files, 52 s, about 2 min left" (the estimate once a file
+    /// is done: the pace so far over the files still to do).
     pub fn line(&self) -> String {
         let total = self.total();
-        let secs = self.elapsed().as_secs();
+        let elapsed = self.elapsed();
+        let secs = elapsed.as_secs();
+        let done = self.done();
         if total == 0 {
             format!("listing files, {secs} s")
+        } else if done == 0 || done >= total {
+            format!("{done}/{total} files, {secs} s")
         } else {
-            format!("{}/{total} files, {secs} s", self.done())
+            let left = elapsed.as_secs_f64() * (total - done) as f64 / done as f64;
+            format!(
+                "{done}/{total} files, {secs} s, about {} left",
+                crate::readiness::ago(left.max(1.0))
+            )
         }
     }
 

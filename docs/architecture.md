@@ -1,6 +1,6 @@
 # Technical Architecture
 
-Stele Context 2.x is a single, zero-dependency Rust binary in `src/` (std-only; `[dependencies]`, `[dev-dependencies]`, and `[build-dependencies]` are empty). The 1.x Python package still on PyPI is frozen, unsupported, and not part of this repository. For getting started, see [README.md](../README.md); for module paths, see [COMPLETE_PROJECT_DOCUMENTATION.md](../COMPLETE_PROJECT_DOCUMENTATION.md).
+Stele Context 2.x is a single, zero-dependency Rust binary in `src/` (std-only; `[dependencies]`, `[dev-dependencies]`, and `[build-dependencies]` are empty). For getting started, see [README.md](../README.md); for module paths, see [COMPLETE_PROJECT_DOCUMENTATION.md](../COMPLETE_PROJECT_DOCUMENTATION.md).
 
 ## System Overview
 
@@ -60,9 +60,8 @@ graph TB
 └── coordination.json                   # Cross-worktree agent registry, shared locks, conflicts, notifications
 ```
 
-- **Zero-pollution startup (`#153`, 2.8):** Starting `serve-mcp` or running read-only commands on an untouched git repository without `.stele-context.toml` does not open or create `.stele-context/store/lock` or `.git/stele-context/coordination.json`. Lookups return an explicit `not_indexed` response until the caller opts in via `index` (or `.stele-context.toml`).
+- **Zero-pollution startup (`#153`, 2.8):** Starting `serve-mcp` or running read-only commands on an untouched git repository without `.stele-context.toml` or an explicit storage directory does not open or create `.stele-context/store/lock` or `.git/stele-context/coordination.json`. Lookups return an explicit `not_indexed` response until the caller opts in via `index`, `.stele-context.toml`, or `STELE_CONTEXT_STORAGE_DIR` / `--storage-dir`.
 - **Automatic `.git/info/exclude` registration (2.8):** When Stele creates a repo-local `.stele-context/` store inside a git checkout, `src/root.rs::ensure_git_exclude` idempotently appends `.stele-context/` to `<git-common-dir>/info/exclude` so the local cache never dirties `git status`.
-- **Legacy 1.5 migration (read-only):** If a pre-existing 1.5 `stele_context.db` is present and no `snapshot.json` exists yet, `src/store/sqlite.rs` and `src/engine/migrate.rs` read the SQLite pages directly in pure Rust, copy records into `snapshot.json`, and leave the original database untouched.
 - **Read-only Git hygiene (2.8):** Every read-only `git` subprocess in `src/` runs via `src/root.rs::git_readonly()` (or explicit flags) with `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0` so read operations never race with concurrent git commands on `.git/index.lock`.
 
 ## How Search Works

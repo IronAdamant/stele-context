@@ -1,8 +1,8 @@
 # Stele Context - Complete Project Documentation
 
-**Last updated:** 2026-12-14. **Release:** Rust crate 2.8.0.
+**Last updated:** 2026-12-17. **Release:** Rust crate 2.8.0 (unreleased changes on branch).
 
-The product is the std-only Rust binary. The 1.x Python package still on PyPI is frozen, unsupported and not part of this repository.
+The product is the std-only Rust binary.
 
 ## Documentation
 

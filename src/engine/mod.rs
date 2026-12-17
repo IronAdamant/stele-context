@@ -4,7 +4,6 @@
 mod fingerprint;
 pub(crate) mod fresh;
 pub(crate) mod gitindex;
-mod migrate;
 mod name_variants;
 mod ops;
 pub mod overlay;
@@ -222,8 +221,8 @@ impl Engine {
         Self::finish(cwd, storage, loaded, false, root, false).map(|(engine, _)| engine)
     }
 
-    /// True when an on-disk store (`snapshot.json` or legacy `stele_context.db`)
-    /// already exists for `cwd` / `storage_flag`. Creates zero files (#153).
+    /// True when an on-disk native store (`snapshot.json`) already exists for
+    /// `cwd` / `storage_flag`. Creates zero files (#153).
     pub fn has_store(cwd: &Path, storage_flag: Option<&Path>) -> bool {
         let root = detect_project_root(cwd);
         let loaded = config::load(root.as_deref());
@@ -231,9 +230,28 @@ impl Engine {
             .is_ok_and(|storage| Store::exists_on_disk(&storage))
     }
 
-    /// True when this project already has a store on disk OR an explicit
-    /// `.stele-context.toml` opt-in marker (#153). Creates zero files.
+    /// True when this project already has a store on disk, an explicit
+    /// `.stele-context.toml` opt-in marker (#153), or a store location given
+    /// from outside: `--storage-dir`, or `STELE_CONTEXT_STORAGE_DIR` (a
+    /// harness that runs Stele for the project sets it). Then the first
+    /// lookup builds the index. Creates zero files.
     pub fn is_opted_in(cwd: &Path, storage_flag: Option<&Path>) -> bool {
+        Self::is_opted_in_with(
+            cwd,
+            storage_flag,
+            std::env::var_os("STELE_CONTEXT_STORAGE_DIR").as_deref(),
+        )
+    }
+
+    /// `is_opted_in` with the environment's storage folder passed in.
+    pub fn is_opted_in_with(
+        cwd: &Path,
+        storage_flag: Option<&Path>,
+        storage_env: Option<&std::ffi::OsStr>,
+    ) -> bool {
+        if storage_flag.is_some() || storage_env.is_some_and(|dir| !dir.is_empty()) {
+            return true;
+        }
         if Self::has_store(cwd, storage_flag) {
             return true;
         }
@@ -310,9 +328,7 @@ impl Engine {
         } else {
             crate::root::resolved(&cwd)
         };
-        let legacy = storage.join("stele_context.db");
-        let documents_only = documents_only && !legacy.is_file();
-        let (mut store, mut disk) = if documents_only {
+        let (store, disk) = if documents_only {
             (Store::open_documents(&storage)?, None)
         } else if look {
             // `project_dir()` of the engine being opened.
@@ -327,16 +343,6 @@ impl Engine {
         } else {
             (Store::open(&storage)?, None)
         };
-        if legacy.is_file() {
-            // A migration replaces the documents the look was taken over.
-            disk = None;
-            let err_path = storage.join("store").join("migrate-error.txt");
-            if let Err(err) = migrate::migrate_if_needed(&storage, &cwd, &mut store) {
-                let _ = fs::write(&err_path, &err);
-            } else if err_path.is_file() {
-                let _ = fs::remove_file(&err_path);
-            }
-        }
         Ok(Engine {
             cwd,
             storage,
@@ -1598,15 +1604,20 @@ impl Engine {
         let mut steps = Vec::new();
         if documents == 0 {
             let paths = progress::source_folders(&self.project_dir());
+            let detail = if Self::is_opted_in(&self.cwd, None) || !self.store.is_ephemeral() {
+                format!(
+                    "Nothing is indexed yet. Run {} (or make a lookup to build it automatically).",
+                    hints.index_call(&paths)
+                )
+            } else {
+                format!(
+                    "Nothing is indexed yet. Run {} (or add .stele-context.toml so the first lookup builds it).",
+                    hints.index_call(&paths)
+                )
+            };
             steps.push(Value::object(vec![
                 ("action", Value::string(hints.name("index"))),
-                (
-                    "detail",
-                    Value::string(format!(
-                        "Nothing is indexed yet. Run {} (the first lookup also starts it).",
-                        hints.index_call(&paths)
-                    )),
-                ),
+                ("detail", Value::string(detail)),
             ]));
         }
         if hints.offers("query") {
@@ -1645,7 +1656,6 @@ impl Engine {
         let preview = self.map_with(None, Some(8), Some(120));
         let mut out = Value::object(vec![
             ("stele_version", Value::string(crate::VERSION)),
-            ("python", host_python()),
             (
                 "project_root",
                 self.project_root_value(),
@@ -1684,7 +1694,7 @@ impl Engine {
                     ("page_count", Value::Null),
                     ("page_size", Value::Null),
                     ("database_size_bytes", Value::Int(store_bytes(&self.storage))),
-                    ("wal_size_bytes", Value::Int(wal_bytes(&self.storage))),
+                    ("wal_size_bytes", Value::Int(0)),
                     ("wal_autocheckpoint", Value::Null),
                     ("busy_timeout_ms", Value::Null),
                     (
@@ -1995,34 +2005,6 @@ impl Engine {
         self.bm25_ready = true;
         self.store.save("clear", &Value::object(vec![]))?;
         Ok(Value::object(vec![("cleared", Value::Bool(true))]))
-    }
-
-    pub fn migrate(&mut self) -> Result<Value, String> {
-        let outcome = migrate::migrate_if_needed(&self.storage, &self.cwd, &mut self.store)?;
-        self.bm25_ready = false;
-        self.rebuild_bm25();
-        match outcome {
-            migrate::Legacy::Absent => {
-                Err("no Python stele_context.db in the storage directory".to_string())
-            }
-            migrate::Legacy::Kept => Ok(Value::object(vec![
-                ("migrated", Value::Bool(false)),
-                (
-                    "reason",
-                    Value::string(
-                        "native store already has documents; legacy database was left untouched",
-                    ),
-                ),
-                ("legacy_untouched", Value::Bool(true)),
-            ])),
-            migrate::Legacy::Copied { documents, chunks } => Ok(Value::object(vec![
-                ("migrated", Value::Bool(true)),
-                ("documents", Value::Int(documents)),
-                ("chunks", Value::Int(chunks)),
-                ("symbols", Value::Int(self.store.state.symbols.len() as i64)),
-                ("legacy_untouched", Value::Bool(true)),
-            ])),
-        }
     }
 
     /// `Ok(Some)` when every indexed file still matches mtime and size.
@@ -2648,20 +2630,6 @@ pub(crate) fn write_kv_file(
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(format!("{chunk_id}_turn{turn}.kv"));
     let _ = std::fs::write(path, crate::store::compress(json_bytes));
-}
-
-fn wal_bytes(storage: &Path) -> i64 {
-    file_len(&storage.join("stele_context.db-wal")) as i64
-}
-
-/// `doctor.python`. See `crate::pyver`: no interpreter is started.
-pub fn host_python() -> crate::json::Value {
-    let text = crate::pyver::host_version();
-    if text.is_empty() {
-        crate::json::Value::Null
-    } else {
-        crate::json::Value::string(text)
-    }
 }
 
 fn plan_field<'a>(plan: &'a Value, key: &str) -> Option<&'a Value> {

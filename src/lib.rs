@@ -15,7 +15,6 @@ pub mod locks;
 pub mod mcp;
 pub mod media;
 pub mod pyre;
-pub mod pyver;
 pub(crate) mod readiness;
 pub mod root;
 pub mod search;

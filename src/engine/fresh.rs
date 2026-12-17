@@ -65,6 +65,8 @@ pub(crate) struct Drift {
     pub gone: Vec<String>,
     /// Files of an indexed kind, new in a folder that holds indexed files.
     pub added: Vec<String>,
+    /// True when the store on disk predates Stele 2.6 (no `summary.json`).
+    pub old_format: bool,
 }
 
 impl Drift {
@@ -77,7 +79,7 @@ impl Drift {
     }
 
     pub(crate) fn is_current(&self) -> bool {
-        !self.head_moved() && self.files() == 0
+        !self.head_moved() && !self.old_format && self.files() == 0
     }
 
     /// "at commit 4885a5da; HEAD is now c52b0047" / "3 files changed on
@@ -95,6 +97,8 @@ impl Drift {
                     short(head)
                 )
             });
+        } else if self.old_format {
+            parts.push("the index is in an older format (before Stele 2.6)".to_string());
         }
         let files = self.files();
         if files > 0 {
@@ -225,6 +229,9 @@ impl Engine {
             changed: disk.changed,
             gone: disk.gone,
             added: disk.added,
+            old_format: !self.store.is_ephemeral()
+                && !self.store.state.documents.is_empty()
+                && !self.store.has_summary(),
         }
     }
 
@@ -232,7 +239,7 @@ impl Engine {
     /// top-level files) the index covers; else the changed files and the
     /// folders with new files (walked with the index's ignore rules).
     pub(crate) fn refresh_paths(&self, drift: &Drift) -> Vec<String> {
-        if drift.head_moved() {
+        if drift.head_moved() || drift.old_format {
             let roots = self.indexed_roots();
             if !roots.is_empty() {
                 return roots;
@@ -314,6 +321,12 @@ impl Engine {
                 "refresh",
                 &Value::object(vec![("removed", Value::Int(gone.len() as i64))]),
             )?;
+        } else if drift.old_format && !self.store.has_summary() {
+            // Upgrade pre-2.6 stores on disk even when no file changed.
+            self.store.save(
+                "refresh",
+                &Value::object(vec![("upgraded", Value::Bool(true))]),
+            )?;
         }
         // New files the walk left out (ignored) are not offered again.
         {
@@ -350,6 +363,8 @@ impl Engine {
                     short(drift.head.as_deref().unwrap_or_default())
                 )
             }
+        } else if drift.old_format {
+            "The index was in an older format (before Stele 2.6)".to_string()
         } else {
             let files = drift.files();
             format!(
@@ -404,18 +419,32 @@ impl Engine {
                 .map(|head| Value::string(short(head)))
                 .unwrap_or(Value::Null),
         ));
+        // The names every tool with a map uses for its age and lag.
+        pairs.push((
+            "analysed_at",
+            indexed_at
+                .map(|at| Value::string(crate::readiness::iso_utc(at)))
+                .unwrap_or(Value::Null),
+        ));
+        let mut behind_commits = if drift.head_moved() {
+            Value::Null
+        } else {
+            Value::Int(0)
+        };
         if drift.head_moved() && !drift.indexed_head.is_empty() {
             if let Some((back, ahead)) = commits_between(
                 &self.project_dir(),
                 &drift.indexed_head,
                 drift.head.as_deref().unwrap_or_default(),
             ) {
+                behind_commits = Value::Int(ahead as i64);
                 pairs.push(("commits_ahead_of_index", Value::Int(ahead as i64)));
                 if back > 0 {
                     pairs.push(("commits_only_in_index", Value::Int(back as i64)));
                 }
             }
         }
+        pairs.push(("behind_commits", behind_commits));
         pairs.push(("files_changed", Value::Int(drift.files() as i64)));
         pairs.push(("fix", Value::string(fix)));
         Value::object(pairs)
@@ -494,11 +523,23 @@ pub(crate) fn mark_behind(value: &mut Value, behind: Value) {
         return;
     };
     let warning = crate::store::string_field(&behind, "warning");
+    let behind_commits = crate::store::field_of(&behind, "behind_commits").cloned();
+    let analysed_at = crate::store::field_of(&behind, "analysed_at").cloned();
     for (key, slot) in pairs.iter_mut() {
         if key == "guidance" {
             if let Value::String(text) = slot {
                 *text = format!("{warning} {text}");
             }
+        }
+    }
+    if let Some(at) = analysed_at {
+        if !pairs.iter().any(|(k, _)| k == "analysed_at") {
+            pairs.insert(0, ("analysed_at".to_string(), at));
+        }
+    }
+    if let Some(commits) = behind_commits {
+        if !pairs.iter().any(|(k, _)| k == "behind_commits") {
+            pairs.insert(0, ("behind_commits".to_string(), commits));
         }
     }
     pairs.insert(0, ("index_behind".to_string(), behind));
@@ -524,7 +565,7 @@ fn count(result: &Value, key: &str) -> usize {
 /// (commits only in `from`, commits only in `to`), from `git rev-list
 /// --left-right --count`. Run only for an answer that could not be
 /// refreshed; None without git.
-fn commits_between(root: &Path, from: &str, to: &str) -> Option<(usize, usize)> {
+pub(crate) fn commits_between(root: &Path, from: &str, to: &str) -> Option<(usize, usize)> {
     let output = crate::root::git_readonly()
         .arg("-C")
         .arg(root)

@@ -91,7 +91,7 @@ claude mcp add stele-context -- stele-context serve-mcp
 }
 ```
 
-Other clients use the same command. `lite` (the default) exposes 26 tools; `standard` adds sessions, history and bulk embeddings (44); `full` adds the 1.x singleton names (62). Every mode lists each tool with a one-line description and its arguments (types, required ones, allowed values): `tools/list` is 10,290 bytes in lite, 14,580 bytes in standard and 19,181 bytes in full (1.5.2: 26.3, 33.3 and 37.7 KB). Results that can run long come back compact (a definition is its signature and a short preview, `index` reports counts); `full=true` on those tools returns everything, see [MIGRATION.md](MIGRATION.md#deliberate-differences).
+Other clients use the same command. `lite` (the default) exposes 26 tools; `standard` adds sessions, history and bulk embeddings (44); `full` adds the 1.x singleton names (62). Every mode lists each tool with a one-line description and its arguments (types, required ones, allowed values): `tools/list` is 10,387 bytes in lite, 14,677 bytes in standard and 19,278 bytes in full (1.5.2: 26.3, 33.3 and 37.7 KB). Results that can run long come back compact (a definition is its signature and a short preview, `index` reports counts); `full=true` on those tools returns everything, see [MIGRATION.md](MIGRATION.md#deliberate-differences).
 
 ## Tool groups
 
@@ -122,7 +122,7 @@ The agent picks the groups for a project in its `AGENTS.md` (or `GEMINI.md` fall
 - A hidden tool is absent from `tools/list`; calling it anyway returns `isError` with the line to change, e.g. `tool "document_lock" is disabled (group "locks") by STELE_DISABLE; remove "locks" from it to enable`.
 - `initialize` instructions (and `doctor`, when anything is hidden) carry one line with the groups that are on and off.
 
-`tools/list` size in 2.8 with everything on, then with `locks`, `notes`, `messages`, or `locks,notes,messages` off: lite 10,290 / 9,852 / 9,731 / 10,290 / 9,293 bytes (no `messages` in lite); standard 14,580 / 13,928 / 13,801 / 14,267 / 12,836 bytes; full 19,181 / 16,792 / 16,456 / 18,868 / 13,754 bytes.
+`tools/list` size with everything on, then with `locks`, `notes`, `messages`, or `locks,notes,messages` off: lite 10,387 / 9,949 / 9,828 / 10,387 / 9,390 bytes (no `messages` in lite); standard 14,677 / 14,025 / 13,898 / 14,364 / 12,933 bytes; full 19,278 / 16,889 / 16,553 / 18,965 / 13,851 bytes.
 
 ## Choosing groups
 
@@ -153,7 +153,7 @@ Stele checks `AGENTS.md` (and `GEMINI.md` fallback) size and mtime on every requ
 
 ### What's new in v2.8.0 (Section 2 Evolution)
 
-- **Zero-pollution startup & `.git/info/exclude` (`#153`):** Starting `serve-mcp` and running read-only calls (`doctor`, `find_definition`, `query`, `stats`, `detect_changes`, `get_search_history`, `document_lock status`, etc.) on an untouched git repository without `.stele-context.toml` creates zero `.stele-context/` files or lockfiles (lookups return `status: "not_indexed"` until explicit `index` or opt-in). Creating a repo-local `.stele-context/` store idempotently registers `.stele-context/` in `.git/info/exclude`.
+- **Zero-pollution startup & `.git/info/exclude` (`#153`):** Starting `serve-mcp` and running read-only calls (`doctor`, `find_definition`, `query`, `stats`, `detect_changes`, `get_search_history`, `document_lock status`, etc.) on an untouched git repository without `.stele-context.toml` or a set storage folder (`STELE_CONTEXT_STORAGE_DIR` / `--storage-dir`) creates zero `.stele-context/` files or lockfiles (lookups return `status: "not_indexed"` until explicit `index` or opt-in). Creating a repo-local `.stele-context/` store idempotently registers `.stele-context/` in `.git/info/exclude`.
 - **Read-only Git lock hygiene:** Every read-only `git` subprocess across `src/` routes through `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0` (`src/root.rs`), preventing `.git/index.lock` contention during parallel agent runs.
 - **Vocabulary-grounded query expansion (`#161`):** `query` (`src/engine/vocab.rs`) expands natural-language and split-identifier queries strictly against verified symbol identifiers already present in `snapshot.json` (`expanded_terms`, honoring `path_prefix`). Ungrounded queries never fabricate synonyms and return plain zero-matches.
 - **Persisted search trail outcomes (`#162`):** `get_search_history` accepts optional `pattern`, `outcome` (`useful_hub`, `dead_end`, `corrected`), and `note` to tag `State.search_log` rows in `snapshot.json`; `query` surfaces `prior_outcomes` and `trail_warning` so later scouts skip exhausted trails. CLI adds `search-history` and `session-reads`.
@@ -163,7 +163,7 @@ Stele checks `AGENTS.md` (and `GEMINI.md` fallback) size and mtime on every requ
 
 ### Core operational guarantees (2.5–2.7)
 
-- **Never answers from an empty index (`2.6`):** The first lookup on an opted-in empty index indexes source folders and waits up to 10 s (`STELE_FIRST_INDEX_WAIT_SECONDS`), or returns `isError` with `status: "building"`, `job_id`, and a `job_status` call to wait once (do not poll). `stele-context ready --json` reports `state` (`missing`, `empty`, `building`, `ready`, `damaged`) in milliseconds from `store/summary.json` and `store/job.json`.
+- **Never answers from an empty index (`2.6`):** When the project has `.stele-context.toml` or a set storage folder (`STELE_CONTEXT_STORAGE_DIR` / `--storage-dir`), the first lookup indexes source folders and waits up to 10 s (`STELE_FIRST_INDEX_WAIT_SECONDS`), or returns `isError` with `status: "building"`, `job_id`, and a `job_status` call to wait once (do not poll). `stele-context ready --json` reports `state` (`missing`, `empty`, `building`, `ready`, `damaged`), `behind_commits`, and `analysed_at` in milliseconds from `store/summary.json` and `store/job.json`.
 - **Never answers from a stale index in silence (`2.7`):** Before answering, read lookups compare `.git/HEAD` and indexed folders' mtime/size (one folder listing per folder, ~6 ms per 1,000 files on Windows) and refresh incrementally (`index_refreshed`), or fall back to a background job / explicit `index_behind` warning if refresh cannot complete.
 - **Fields and `named_in` (`2.5`):** `find_references` tracks Rust struct/enum fields (`field_access`, `struct_field`, `write: true`, `owner`), excludes `self_references` from `total`, and surfaces cross-language/doc/string mentions (`named_in` and CamelCase `named_in.variants`) on `find_references` and `impact_radius`.
 - **Git worktrees (`2.4`):** Pass `worktree_root` (CLI `--worktree` or env `STELE_WORKTREE_ROOT`) to query the main index plus an in-memory overlay of files that differ in that worktree without mutating main's store.
