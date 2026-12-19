@@ -7,13 +7,7 @@ use crate::config::Config;
 use std::env;
 use std::path::{Path, PathBuf};
 
-/// `Path.resolve()`: symlinks and Windows 8.3 short names expanded, as
-/// 1.5.2 resolves its working directory. The verbatim prefix Windows adds
-/// (`\\?\`) is dropped so the text stays an ordinary path.
-pub fn resolved(path: &Path) -> PathBuf {
-    let Ok(real) = std::fs::canonicalize(path) else {
-        return path.to_path_buf();
-    };
+fn strip_verbatim(real: PathBuf) -> PathBuf {
     if cfg!(windows) {
         let text = real.to_string_lossy();
         if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
@@ -24,6 +18,34 @@ pub fn resolved(path: &Path) -> PathBuf {
         }
     }
     real
+}
+
+/// `Path.resolve()`: symlinks and Windows 8.3 short names expanded, as
+/// 1.5.2 resolves its working directory. The verbatim prefix Windows adds
+/// (`\\?\`) is dropped so the text stays an ordinary path. When `path` does
+/// not exist yet, resolves its longest existing ancestor and re-attaches the
+/// remaining components (so macOS `/tmp/...` matches `/private/tmp/...`).
+pub fn resolved(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return strip_verbatim(real);
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        if let Ok(real_parent) = std::fs::canonicalize(parent) {
+            let mut out = strip_verbatim(real_parent);
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
 }
 
 pub fn home_dir() -> Option<PathBuf> {
@@ -126,25 +148,15 @@ pub(crate) fn ensure_git_exclude(project_root: &Path, storage: &Path) {
     if !common.is_dir() {
         return;
     }
-    let rel = storage.strip_prefix(project_root).ok().or_else(|| {
+    let rel_str = if let Ok(path) = storage.strip_prefix(project_root) {
+        path.to_string_lossy().replace('\\', "/")
+    } else {
         let res_root = resolved(project_root);
         let res_storage = resolved(storage);
-        res_storage
-            .strip_prefix(&res_root)
-            .ok()
-            .map(|_| Path::new(""))
-    });
-    let rel_str = match rel {
-        Some(path) if !path.as_os_str().is_empty() => path.to_string_lossy().replace('\\', "/"),
-        Some(_) => {
-            let res_root = resolved(project_root);
-            let res_storage = resolved(storage);
-            match res_storage.strip_prefix(&res_root) {
-                Ok(p) if !p.as_os_str().is_empty() => p.to_string_lossy().replace('\\', "/"),
-                _ => return,
-            }
+        match res_storage.strip_prefix(&res_root) {
+            Ok(p) => p.to_string_lossy().replace('\\', "/"),
+            Err(_) => return,
         }
-        None => return,
     };
     let clean = rel_str.trim_matches('/');
     if clean.is_empty() {
@@ -211,5 +223,28 @@ mod tests {
         ensure_git_exclude(&root, &outside);
         assert_eq!(fs::read_to_string(&exclude).unwrap(), first);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_git_exclude_handles_nonexistent_storage_under_symlinked_parent() {
+        let base = crate::test_dir("git-exclude-symlink");
+        let _ = fs::remove_dir_all(&base);
+        let real_repo = base.join("real-repo");
+        fs::create_dir_all(real_repo.join(".git/info")).unwrap();
+        let link_repo = base.join("link-repo");
+        std::os::unix::fs::symlink(&real_repo, &link_repo).unwrap();
+
+        let canonical_root = resolved(&real_repo);
+        let nonexistent_storage = link_repo.join(".stele-context");
+        assert!(!nonexistent_storage.exists());
+
+        ensure_git_exclude(&canonical_root, &nonexistent_storage);
+        let exclude = fs::read_to_string(real_repo.join(".git/info/exclude")).unwrap();
+        assert!(
+            exclude.lines().any(|l| l.trim() == ".stele-context/"),
+            "expected .stele-context/ in exclude, got: {exclude:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

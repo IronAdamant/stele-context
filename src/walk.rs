@@ -298,7 +298,15 @@ fn normalize(path: &Path) -> String {
 }
 
 fn normalize_under(root: &Path, path: &Path) -> String {
-    native_sep(&path.strip_prefix(root).unwrap_or(path).to_string_lossy())
+    if let Ok(rel) = path.strip_prefix(root) {
+        return native_sep(&rel.to_string_lossy());
+    }
+    let res_root = crate::root::resolved(root);
+    let res_path = crate::root::resolved(path);
+    if let Ok(rel) = res_path.strip_prefix(&res_root) {
+        return native_sep(&rel.to_string_lossy());
+    }
+    native_sep(&path.to_string_lossy())
 }
 
 /// Match 1.5.2 `Path` text: forward slashes on Unix, backslashes on Windows.
