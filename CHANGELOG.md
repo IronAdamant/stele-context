@@ -1,3 +1,14 @@
+## [Unreleased] - 2026-12-26
+
+### Added
+- **Warm Pre-Warmer & 5-State Readiness (`src/warm.rs`, `src/readiness.rs`):** Added fast incremental `--warm` / `warm` with detached `--background`, bounded `--wait-ms`, `--force` corrupt-store repair, and unambiguous 5-state `health` (`UNINDEXED | INDEXING | READY_EMPTY | READY | ERROR`) in `ready --json`.
+- **Rust Precision & `diff-constants` (`src/symbols/rust_precision.rs`, `src/symbols/rust_cfg.rs`, `src/diff_constants*.rs`):** Added `#[cfg(...)]` / `#[cfg(test)]` / trait-impl / inherent-impl symbol tracking (with char-literal and multi-chunk `rebuild_symbols` precision) and 1-to-1 Rust & C/C++ `diff-constants --ref <path> --target <path> --json`.
+- **Embedded `Velum v0.3.6` subset (`src/velum/`, 7 files, `stamp=6cc39c62...`):** Verified verbatim via `velum embed-check src/velum` and `tests/velum_copy.rs`.
+
+### Security & Hardening (QA Passes #1/#2, Combined Suites #1/#2, Meta-Reviews #1/#2)
+- **Pre-Truncation Secret Redaction & Sentinel Fencing (`src/mcp/redact*.rs`, `src/mcp/fence.rs`, `src/engine/`):** Redacts high-confidence secrets (Unicode 15.1.0 `CleanView` invisible-char spans, PEM, AWS/GitHub/OpenAI/Anthropic/Bearer, `\\u0040`/`\\u003a` URL creds) on full chunk/excerpt text *before* 400-char `content_preview` truncation; defangs `<tool_output>`, `<stored-data>`, `<system>`, `<instructions>`, and `<untrusted_source>`.
+- **MCP Framing & Root/Git Hardening (`src/mcp/roots.rs`, `src/root.rs`, `src/git_autocrlf.rs`):** Enforces strict `project_root` validation (`$HOME`, system roots, drive-relative paths refused), extracts top-level primitive `"id"` on oversized `>4 MiB` MCP lines (`-32600`), rejects non-primitive `id` with `-32600` + `"id": null`, pins trusted OS `git` with case-insensitive `GIT_*` scrubbing and pure-Rust local-first Windows `core.autocrlf` (BOM, bare booleans, main-worktree `worktreeConfig`), and keeps all new/modified test files `<500` executable LOC (`277` tests).
+
 ## [2.9.0] - 2026-12-18
 
 ### Added
