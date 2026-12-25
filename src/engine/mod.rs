@@ -2279,7 +2279,12 @@ impl Engine {
     /// absolute path without one.
     pub(crate) fn doc_path(&self, input: &str) -> String {
         if self.rooted {
-            normalize(input)
+            let path = Path::new(input);
+            if path.is_absolute() {
+                rel_of(&self.cwd, path)
+            } else {
+                normalize(input)
+            }
         } else {
             absolute_text(&self.cwd, input)
         }
@@ -2512,7 +2517,21 @@ fn normalize_prefix(cwd: &Path, prefix: &str) -> String {
                 text
             }
         }
-        Err(_) => prefix.replace('\\', "/"),
+        Err(_) => {
+            let res_cwd = crate::root::resolved(cwd);
+            let res_cleaned = crate::root::resolved(&cleaned);
+            match res_cleaned.strip_prefix(&res_cwd) {
+                Ok(rel) => {
+                    let text = rel.to_string_lossy().replace('\\', "/");
+                    if text.is_empty() {
+                        ".".into()
+                    } else {
+                        text
+                    }
+                }
+                Err(_) => prefix.replace('\\', "/"),
+            }
+        }
     }
 }
 
@@ -2663,7 +2682,15 @@ pub(crate) fn content_sha(rel: &str, bytes: &[u8]) -> String {
 }
 
 pub(crate) fn rel_of(cwd: &Path, path: &Path) -> String {
-    crate::walk::native_sep(&path.strip_prefix(cwd).unwrap_or(path).to_string_lossy())
+    if let Ok(rel) = path.strip_prefix(cwd) {
+        return crate::walk::native_sep(&rel.to_string_lossy());
+    }
+    let res_cwd = crate::root::resolved(cwd);
+    let res_path = crate::root::resolved(path);
+    if let Ok(rel) = res_path.strip_prefix(&res_cwd) {
+        return crate::walk::native_sep(&rel.to_string_lossy());
+    }
+    crate::walk::native_sep(&path.to_string_lossy())
 }
 
 /// `str(Path(text).resolve())` for a path that may not exist: joined to
@@ -2684,7 +2711,7 @@ pub(crate) fn absolute_text(cwd: &Path, text: &str) -> String {
             other => cleaned.push(other.as_os_str()),
         }
     }
-    crate::walk::native_sep(&cleaned.to_string_lossy())
+    crate::walk::native_sep(&crate::root::resolved(&cleaned).to_string_lossy())
 }
 
 fn normalize(path: &str) -> String {
@@ -2877,6 +2904,75 @@ mod tests {
         let found = engine.search("classify", "keyword", 5);
         assert!(crate::json::to_string(&found).contains("classify"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn index_and_remove_deduplicate_symlinked_and_canonical_paths() {
+        let base = crate::test_dir("symlink-dedup");
+        let _ = fs::remove_dir_all(&base);
+        let real = base.join("real");
+        fs::create_dir_all(real.join(".git")).unwrap();
+        fs::create_dir_all(real.join("src")).unwrap();
+        fs::write(real.join("src/lib.rs"), "pub fn greet() -> i32 { 1 }\n").unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let canonical_root = crate::root::resolved(&real);
+        let store = base.join("store");
+        let mut engine = Engine::open_at(canonical_root.clone(), store).unwrap();
+
+        let via_link = link.join("src/lib.rs").to_string_lossy().into_owned();
+        let via_real = canonical_root
+            .join("src/lib.rs")
+            .to_string_lossy()
+            .into_owned();
+        engine
+            .index(std::slice::from_ref(&via_link), false)
+            .unwrap();
+        engine
+            .index(std::slice::from_ref(&via_real), false)
+            .unwrap();
+        assert_eq!(engine.store.state.documents.len(), 1);
+        assert_eq!(engine.store.state.documents[0].path, "src/lib.rs");
+
+        let removed = engine.remove(&via_real).unwrap();
+        assert!(
+            crate::json::to_string(&removed).contains("\"removed\":true"),
+            "{removed:?}"
+        );
+        assert!(engine.store.state.documents.is_empty());
+
+        // Also verify unrooted projects deduplicate symlink vs canonical paths.
+        let unrooted_real = base.join("unrooted-real");
+        fs::create_dir_all(unrooted_real.join("src")).unwrap();
+        fs::write(unrooted_real.join("src/a.rs"), "pub fn a() -> i32 { 2 }\n").unwrap();
+        let unrooted_link = base.join("unrooted-link");
+        std::os::unix::fs::symlink(&unrooted_real, &unrooted_link).unwrap();
+        let mut unrooted = Engine::open_at(
+            crate::root::resolved(&unrooted_real),
+            base.join("unrooted-store"),
+        )
+        .unwrap();
+        let u_link = unrooted_link
+            .join("src/a.rs")
+            .to_string_lossy()
+            .into_owned();
+        let u_real = crate::root::resolved(&unrooted_real)
+            .join("src/a.rs")
+            .to_string_lossy()
+            .into_owned();
+        unrooted.index(&[u_link], false).unwrap();
+        unrooted
+            .index(std::slice::from_ref(&u_real), false)
+            .unwrap();
+        assert_eq!(unrooted.store.state.documents.len(), 1);
+        let u_removed = unrooted.remove(&u_real).unwrap();
+        assert!(
+            crate::json::to_string(&u_removed).contains("\"removed\":true"),
+            "{u_removed:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }
 
