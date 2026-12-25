@@ -138,7 +138,11 @@ impl McpServer {
             .and_then(|item| get(item, "text"))
             .and_then(as_str)
             .unwrap_or("");
-        (json::parse(text).unwrap_or(Value::Null), is_error)
+        let body = text
+            .strip_prefix("<stored-data>\n")
+            .and_then(|s| s.strip_suffix("\n</stored-data>"))
+            .unwrap_or(text);
+        (json::parse(body).unwrap_or(Value::Null), is_error)
     }
 
     fn ok_call(&mut self, tool: &str, arguments: &str) -> Value {

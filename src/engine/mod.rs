@@ -11,9 +11,11 @@ mod own_body;
 pub(crate) mod progress;
 mod python_mentions;
 mod query;
+mod query_cache;
 mod references;
 mod vocab;
 
+pub use query::DefOptions;
 pub use references::{RefOptions, FIELD_ROWS};
 
 use crate::chunk::{self, Produced};
@@ -45,6 +47,9 @@ pub struct Engine {
     hnsw_ready: std::cell::Cell<bool>,
     /// The graph numbers for the current store, once known.
     graph_cache: std::cell::Cell<Option<(i64, f64, f64)>>,
+    /// Warm O(1) lookup tables keyed by `store.generation()` so repeated queries
+    /// against an unchanged index never linearly rescan symbols/chunks/edges.
+    query_cache: std::cell::RefCell<query_cache::QueryCache>,
     chunk_size: usize,
     max_chunk_size: usize,
     respect_gitignore: bool,
@@ -92,6 +97,7 @@ impl Engine {
             self.bm25_excluded.clear();
             self.hnsw_ready.set(false);
             self.graph_cache.set(None);
+            self.query_cache.borrow_mut().clear();
         }
     }
 
@@ -304,6 +310,7 @@ impl Engine {
             hnsw: std::cell::RefCell::new(crate::search::Hnsw::new()),
             hnsw_ready: std::cell::Cell::new(true),
             graph_cache: std::cell::Cell::new(None),
+            query_cache: std::cell::RefCell::new(query_cache::QueryCache::new()),
             chunk_size: loaded.chunk_size.unwrap_or(256).max(1) as usize,
             max_chunk_size: loaded.max_chunk_size.unwrap_or(4096).max(1) as usize,
             respect_gitignore: loaded.respect_gitignore.unwrap_or(true),
@@ -371,6 +378,7 @@ impl Engine {
             hnsw: std::cell::RefCell::new(crate::search::Hnsw::new()),
             hnsw_ready: std::cell::Cell::new(false),
             graph_cache: std::cell::Cell::new(None),
+            query_cache: std::cell::RefCell::new(query_cache::QueryCache::new()),
             chunk_size: loaded.chunk_size.unwrap_or(256).max(1) as usize,
             max_chunk_size: loaded.max_chunk_size.unwrap_or(4096).max(1) as usize,
             respect_gitignore: loaded.respect_gitignore.unwrap_or(true),
@@ -456,19 +464,40 @@ impl Engine {
                 )
             })
             .collect();
+        let mut file_meta_cache: std::collections::HashMap<
+            String,
+            crate::symbols::rust_precision::RustFileAnalysis,
+        > = std::collections::HashMap::new();
         for (id, path, content, line_map) in chunks {
             let position = positions.get(&id).copied().unwrap_or(0);
+            let analysis = file_meta_cache.entry(path.clone()).or_insert_with(|| {
+                let abs = self.cwd.join(&path);
+                fs::read_to_string(&abs)
+                    .map(|src| crate::symbols::rust_precision::analyze_file(&src))
+                    .unwrap_or_default()
+            });
             for hit in symbols::extract_all("rs", &content) {
                 let _id = self.take_symbol_id();
+                let abs_line = chunk::lines::absolute(&line_map, hit.line);
+                let line_meta = analysis.at(abs_line);
+                let mut cfg_gates = hit.cfg_gates;
+                for g in line_meta.cfg_gates {
+                    if !cfg_gates.contains(&g) {
+                        cfg_gates.push(g);
+                    }
+                }
                 fresh.push(Symbol {
                     name: hit.name,
                     kind: hit.kind,
                     role: hit.role,
-                    line: chunk::lines::absolute(&line_map, hit.line),
+                    line: abs_line,
                     container: hit.container,
                     chunk_id: id.clone(),
                     path: path.clone(),
                     chunk_index: position,
+                    item_kind: hit.item_kind,
+                    cfg_test: hit.cfg_test || line_meta.cfg_test,
+                    cfg_gates,
                 });
             }
             touched.insert(id);
@@ -482,6 +511,7 @@ impl Engine {
             .retain(|sym| !touched.contains(&sym.chunk_id));
         self.store.state.symbols.extend(fresh);
         self.store.state.edges = symbols::build_edges(&self.store.state.symbols);
+        self.query_cache.borrow_mut().clear();
         let _ = self.store.save(
             "symbol_rules",
             &Value::object(vec![
@@ -533,6 +563,9 @@ impl Engine {
             order.sort_by_key(|at| self.store.state.chunks[*at].start);
             // Map each chunk onto the file, then extract its symbols again:
             // file lines, plus the references 2.3 finds that 1.5.2 does not.
+            let rust_analysis = extension_of(&path)
+                .eq_ignore_ascii_case("rs")
+                .then(|| crate::symbols::rust_precision::analyze_file(&text));
             let mut cursor = 0usize;
             for (position, at) in order.iter().enumerate() {
                 let chunk = &mut self.store.state.chunks[*at];
@@ -544,15 +577,31 @@ impl Engine {
                     .unwrap_or_else(|| extension_of(&chunk.path).to_string());
                 for hit in symbols::extract_all(&ext, &chunk.content) {
                     let _id = self.take_symbol_id();
+                    let abs_line = chunk::lines::absolute(&chunk.line_map, hit.line);
+                    let (cfg_test, cfg_gates) = if let Some(analysis) = &rust_analysis {
+                        let m = analysis.at(abs_line);
+                        let mut gates = hit.cfg_gates;
+                        for g in m.cfg_gates {
+                            if !gates.contains(&g) {
+                                gates.push(g);
+                            }
+                        }
+                        (hit.cfg_test || m.cfg_test, gates)
+                    } else {
+                        (hit.cfg_test, hit.cfg_gates)
+                    };
                     fresh.push(Symbol {
                         name: hit.name,
                         kind: hit.kind,
                         role: hit.role,
-                        line: chunk::lines::absolute(&chunk.line_map, hit.line),
+                        line: abs_line,
                         container: hit.container,
                         chunk_id: chunk.id.clone(),
                         path: path.clone(),
                         chunk_index: position,
+                        item_kind: hit.item_kind,
+                        cfg_test,
+                        cfg_gates,
                     });
                 }
             }
@@ -567,6 +616,7 @@ impl Engine {
             .retain(|sym| !converted.contains(&sym.path));
         self.store.state.symbols.extend(fresh);
         self.store.state.edges = symbols::build_edges(&self.store.state.symbols);
+        self.query_cache.borrow_mut().clear();
         let _ = self.store.save(
             "symbol_lines",
             &Value::object(vec![("documents", Value::Int(converted.len() as i64))]),
@@ -599,6 +649,7 @@ impl Engine {
         self.bm25_excluded.clear();
         self.hnsw_ready.set(false);
         self.graph_cache.set(None);
+        self.query_cache.borrow_mut().clear();
         Ok(())
     }
 
@@ -623,6 +674,14 @@ impl Engine {
     }
 
     pub fn index(&mut self, paths: &[String], force: bool) -> Result<Value, String> {
+        if let Some(err) = self.store.corrupt_error() {
+            if !force {
+                return Err(format!(
+                    "corrupt store ({err}); refusing to overwrite without --force (run `stele-context index --force` or `stele-context warm --force`)"
+                ));
+            }
+            self.store.clear_corrupt();
+        }
         // 2.6: the commit the index is built at, for `ready`'s stale check.
         let head = if self.overlay {
             None
@@ -1499,7 +1558,7 @@ impl Engine {
             if tokens < min_tokens {
                 continue;
             }
-            let preview: String = chunk.content.chars().take(120).collect();
+            let preview = crate::mcp::redact::redact_preview(&chunk.content, 120, "");
             missing.push(Value::object(vec![
                 ("chunk_id", Value::string(&chunk.id)),
                 ("document_path", Value::string(&chunk.path)),
@@ -1681,8 +1740,19 @@ impl Engine {
             ("detail", Value::string(&ritual)),
         ]));
         let preview = self.map_with(None, Some(8), Some(120));
+        let ready_state = if self.store.is_ephemeral() && !self.overlay {
+            crate::readiness::of_storage_with(
+                &self.storage,
+                &self.project_dir(),
+                &hints,
+                self.opted_in,
+            )
+        } else {
+            crate::readiness::of_engine(self, &hints)
+        };
         let mut out = Value::object(vec![
             ("stele_version", Value::string(crate::VERSION)),
+            ("health", Value::string(ready_state.health().as_str())),
             (
                 "project_root",
                 self.project_root_value(),
@@ -1913,6 +1983,11 @@ impl Engine {
         Ok(Value::object(out))
     }
 
+    /// Error message if `snapshot.json` existed on disk but failed to parse.
+    pub fn corrupt_error(&self) -> Option<&str> {
+        self.store.corrupt_error()
+    }
+
     /// The document, chunk and symbol counts with the newest index time,
     /// the commit and the folders, as `ready` reads them from summary.json.
     pub fn summary(&self) -> Value {
@@ -1936,6 +2011,7 @@ impl Engine {
         let mut pairs = vec![
             ("version".to_string(), Value::string(crate::VERSION)),
             ("state".to_string(), Value::string(&ready.state)),
+            ("health".to_string(), Value::string(ready.health().as_str())),
             ("summary".to_string(), Value::string(&ready.summary)),
             (
                 "fix".to_string(),
@@ -2032,9 +2108,11 @@ impl Engine {
     }
 
     pub fn clear(&mut self) -> Result<Value, String> {
+        self.store.clear_corrupt();
         self.store.state = crate::store::State::default();
         self.bm25 = Bm25::new();
         self.bm25_ready = true;
+        self.query_cache.borrow_mut().clear();
         self.store.save("clear", &Value::object(vec![]))?;
         Ok(Value::object(vec![("cleared", Value::Bool(true))]))
     }
@@ -2138,6 +2216,8 @@ impl Engine {
         } else {
             text.split('\n').collect()
         };
+        let rust_analysis = (!media && extension_of(rel).eq_ignore_ascii_case("rs"))
+            .then(|| crate::symbols::rust_precision::analyze_file(&text));
         let mut cursor = 0usize;
         for piece in &produced {
             let map = if media {
@@ -2145,7 +2225,7 @@ impl Engine {
             } else {
                 chunk::lines::line_map(&file_lines, &piece.content, &mut cursor)
             };
-            self.commit_piece(rel, piece, map);
+            self.commit_piece_with_meta(rel, piece, map, rust_analysis.as_ref());
         }
         self.store.state.documents.push(Document {
             path: rel.to_string(),
@@ -2248,6 +2328,7 @@ impl Engine {
         self.store.state.symbols.retain(|sym| sym.path != rel);
         self.hnsw_ready.set(false);
         self.graph_cache.set(None);
+        self.query_cache.borrow_mut().clear();
     }
 
     fn rebuild_bm25(&mut self) {
@@ -2436,16 +2517,10 @@ fn normalize_prefix(cwd: &Path, prefix: &str) -> String {
 }
 
 fn trim_ann(text: &str, max_chars: Option<usize>) -> String {
-    let Some(max) = max_chars else {
-        return text.to_string();
-    };
-    let count = text.chars().count();
-    if count <= max {
-        return text.to_string();
+    match max_chars {
+        Some(max) => crate::mcp::redact::redact_preview(text, max, "…"),
+        None => crate::mcp::redact::redact_secrets(text),
     }
-    let mut out: String = text.chars().take(max).collect();
-    out.push('…');
-    out
 }
 
 fn file_len(path: &Path) -> u64 {
@@ -2516,14 +2591,35 @@ fn collect(
     extra_skip: &[String],
     rooted: bool,
 ) -> Result<Vec<(String, PathBuf)>, String> {
+    let canon_cwd = crate::root::resolved(cwd);
     let inputs: Vec<PathBuf> = if paths.is_empty() {
         vec![cwd.to_path_buf()]
     } else {
-        paths.iter().map(|path| cwd.join(path)).collect()
+        let mut validated = Vec::with_capacity(paths.len());
+        for path in paths {
+            validated.push(crate::root::validate_path_within_root(cwd, path)?);
+        }
+        validated
     };
     let mut out = Vec::new();
     for input in inputs {
+        if crate::root::is_symlink_or_junction(&input, None)
+            && crate::root::canonical_within_root(&canon_cwd, &input).is_none()
+        {
+            return Err(format!(
+                "path '{}' escapes project root '{}' via symlink or junction",
+                input.display(),
+                cwd.display()
+            ));
+        }
         if input.is_file() {
+            if crate::root::canonical_within_root(&canon_cwd, &input).is_none() {
+                return Err(format!(
+                    "path '{}' escapes project root '{}'",
+                    input.display(),
+                    cwd.display()
+                ));
+            }
             let key = if rooted {
                 rel_of(cwd, &input)
             } else {
@@ -2537,6 +2633,9 @@ fn collect(
                 .map_err(|err| err.to_string())?
             {
                 let abs = input.join(&rel);
+                if crate::root::canonical_within_root(&canon_cwd, &abs).is_none() {
+                    continue;
+                }
                 let key = if rooted {
                     rel_of(cwd, &abs)
                 } else {
@@ -2633,6 +2732,9 @@ fn store_bytes(storage: &std::path::Path) -> i64 {
 
 fn kv_cache_bytes(storage: &Path) -> u64 {
     let root = storage.join("kv_cache");
+    if crate::root::is_symlink_or_junction(&root, None) {
+        return 0;
+    }
     let mut total = 0u64;
     let mut stack = vec![root];
     while let Some(dir) = stack.pop() {
@@ -2641,7 +2743,11 @@ fn kv_cache_bytes(storage: &Path) -> u64 {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            let ft = entry.file_type().ok();
+            if crate::root::is_symlink_or_junction(&path, ft.as_ref()) {
+                continue;
+            }
+            if ft.is_some_and(|t| t.is_dir()) {
                 stack.push(path);
             } else if let Ok(meta) = entry.metadata() {
                 total += meta.len();
@@ -2657,11 +2763,28 @@ pub(crate) fn write_kv_file(
     chunk_id: &str,
     turn: i64,
     json_bytes: &[u8],
-) {
-    let dir = storage.join("kv_cache").join(session);
-    let _ = std::fs::create_dir_all(&dir);
+) -> Result<(), String> {
+    crate::root::validate_safe_filename_token(session, "session_id")?;
+    crate::root::validate_safe_filename_token(chunk_id, "chunk_id")?;
+    let base = storage.join("kv_cache");
+    if crate::root::is_symlink_or_junction(&base, None) {
+        return Err("kv_cache cannot be a symlink or junction".to_string());
+    }
+    let dir = base.join(session);
+    if crate::root::is_symlink_or_junction(&dir, None) {
+        return Err("kv_cache session dir cannot be a symlink or junction".to_string());
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create kv_cache dir: {e}"))?;
+    let canon_base = crate::root::resolved(&base);
+    if crate::root::canonical_within_root(&canon_base, &dir).is_none() {
+        return Err("kv_cache session path escapes storage directory".to_string());
+    }
     let path = dir.join(format!("{chunk_id}_turn{turn}.kv"));
-    let _ = std::fs::write(path, crate::store::compress(json_bytes));
+    if crate::root::is_symlink_or_junction(&path, None) {
+        return Err("kv_cache file cannot be a symlink".to_string());
+    }
+    std::fs::write(path, crate::store::compress(json_bytes))
+        .map_err(|e| format!("write kv file: {e}"))
 }
 
 fn plan_field<'a>(plan: &'a Value, key: &str) -> Option<&'a Value> {
@@ -2966,6 +3089,16 @@ impl Engine {
     }
 
     pub fn commit_piece(&mut self, rel: &str, piece: &Produced, line_map: Vec<(u32, u32)>) {
+        self.commit_piece_with_meta(rel, piece, line_map, None);
+    }
+
+    fn commit_piece_with_meta(
+        &mut self,
+        rel: &str,
+        piece: &Produced,
+        line_map: Vec<(u32, u32)>,
+        rust_analysis: Option<&crate::symbols::rust_precision::RustFileAnalysis>,
+    ) {
         // Every symbol already in the store counts file lines here: a
         // non-empty store went through `file_lines_once` when it was loaded
         // in full, and an empty one has none. Say so, or the next open of a
@@ -2981,19 +3114,36 @@ impl Engine {
             .unwrap_or_else(|| extension_of(rel).to_string());
         for hit in symbols::extract_all(&ext, &piece.content) {
             let _id = self.take_symbol_id();
+            let abs_line = chunk::lines::absolute(&line_map, hit.line);
+            let (cfg_test, cfg_gates) = if let Some(analysis) = rust_analysis {
+                let m = analysis.at(abs_line);
+                let mut gates = hit.cfg_gates;
+                for g in m.cfg_gates {
+                    if !gates.contains(&g) {
+                        gates.push(g);
+                    }
+                }
+                (hit.cfg_test || m.cfg_test, gates)
+            } else {
+                (hit.cfg_test, hit.cfg_gates)
+            };
             self.store.state.symbols.push(Symbol {
                 name: hit.name,
                 kind: hit.kind,
                 role: hit.role,
-                line: chunk::lines::absolute(&line_map, hit.line),
+                line: abs_line,
                 container: hit.container,
                 chunk_id: id.clone(),
                 path: rel.to_string(),
                 chunk_index: piece.index,
+                item_kind: hit.item_kind,
+                cfg_test,
+                cfg_gates,
             });
         }
         self.hnsw_ready.set(false);
         self.graph_cache.set(None);
+        self.query_cache.borrow_mut().clear();
         self.store.state.chunks.push(Chunk {
             id,
             path: rel.to_string(),

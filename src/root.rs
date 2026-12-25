@@ -4,6 +4,11 @@
 //! `.stele-context.toml` wins. With neither, storage is `~/.stele-context`.
 
 use crate::config::Config;
+use crate::git_autocrlf::system_gitconfig_autocrlf;
+pub(crate) use crate::root_guards::{
+    confine_config_storage_dir, validate_path_within_root, validate_safe_file_path,
+    validate_safe_filename_token, validate_storage_path,
+};
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -48,6 +53,120 @@ pub fn detect_project_root(start: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Returns `true` when `path` is a symlink or a Windows NTFS reparse point / junction.
+pub(crate) fn is_symlink_or_junction(path: &Path, file_type: Option<&std::fs::FileType>) -> bool {
+    if file_type.is_some_and(std::fs::FileType::is_symlink) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        if file_type.is_some() {
+            return false;
+        }
+        std::fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+    }
+}
+
+pub(crate) fn normalized_slash(path: &Path) -> String {
+    let s = crate::velum::root::strip_verbatim_prefix(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    if s.len() > 1 {
+        s.trim_end_matches('/').to_string()
+    } else {
+        s
+    }
+}
+
+/// Segment-aware containment check (`candidate` equals or sits inside `root`),
+/// case-insensitive on Windows so drive casing never mismatches and `C:/repo`
+/// never matches sibling `C:/repo2`.
+pub(crate) fn path_is_within(root: &Path, candidate: &Path) -> bool {
+    let r = normalized_slash(root);
+    let c = normalized_slash(candidate);
+    if cfg!(windows) {
+        let rl = r.to_ascii_lowercase();
+        let cl = c.to_ascii_lowercase();
+        if cl == rl {
+            return true;
+        }
+        let prefix = if rl.ends_with('/') {
+            rl
+        } else {
+            format!("{rl}/")
+        };
+        cl.starts_with(&prefix)
+    } else {
+        if c == r {
+            return true;
+        }
+        let prefix = if r.ends_with('/') { r } else { format!("{r}/") };
+        c.starts_with(&prefix)
+    }
+}
+
+/// Canonicalizes `candidate` and returns `Some(resolved)` only when it lies inside `canon_root`.
+pub(crate) fn canonical_within_root(canon_root: &Path, candidate: &Path) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(candidate).ok()?;
+    let clean = resolved(&real);
+    path_is_within(canon_root, &clean).then_some(clean)
+}
+
+/// Dynamically resolve a validated project root from an optional per-call
+/// `candidate` (falling back to `fallback_cwd`), preferring the nearest git
+/// repository root via `velum::root::discover_git_root`.
+///
+/// Hard-refuses `$HOME` (`USERPROFILE`, `HOME`, `C:\Users\*`, `/Users/*`,
+/// `/home/*`, `/root`), filesystem roots (`C:\`, `/`), Windows device paths,
+/// and Windows NTFS ADS unless `allow_home_root == true` (device paths and
+/// ADS remain unconditionally rejected).
+pub fn resolve_project_root(
+    candidate: Option<&Path>,
+    fallback_cwd: &Path,
+    allow_home_root: bool,
+) -> Result<PathBuf, String> {
+    let raw = candidate.unwrap_or(fallback_cwd);
+    validate_safe_file_path(raw)?;
+    let sanitized =
+        crate::velum::root::validate_root_path(raw, allow_home_root).map_err(|e| e.to_string())?;
+    match crate::velum::root::discover_git_root(&sanitized, allow_home_root) {
+        Ok(git_root) => Ok(git_root),
+        Err(crate::velum::root::RootError::NotGitRepo(_)) => {
+            // Non-git project directory (e.g. `.stele-context.toml` or explicit folder):
+            // prefer nearest `.stele-context.toml` if valid, else return the sanitized dir.
+            let abs = if sanitized.is_absolute() {
+                sanitized.clone()
+            } else {
+                env::current_dir()
+                    .map(|cwd| crate::velum::root::strip_verbatim_prefix(&cwd.join(&sanitized)))
+                    .unwrap_or_else(|_| sanitized.clone())
+            };
+            crate::velum::root::validate_root_path(&abs, allow_home_root)
+                .map_err(|e| e.to_string())?;
+            for dir in abs.ancestors() {
+                if dir.join(".stele-context.toml").is_file() {
+                    return crate::velum::root::validate_root_path(dir, allow_home_root)
+                        .map_err(|e| e.to_string());
+                }
+            }
+            Ok(resolved(&abs))
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 /// The git common directory of the checkout that holds `start`: the
 /// `.git` directory of a main checkout, or the one a linked worktree's
 /// `.git` file points to through its `commondir`. None outside git.
@@ -88,30 +207,225 @@ pub fn resolve_storage_dir(
     project_root: Option<&Path>,
 ) -> Result<PathBuf, String> {
     if let Some(path) = flag {
+        validate_storage_path(path)?;
         return Ok(path.to_path_buf());
     }
     if let Some(path) = &config.storage_dir {
-        return Ok(PathBuf::from(path));
+        let root =
+            project_root.ok_or_else(|| "config storage_dir requires a project root".to_string())?;
+        return confine_config_storage_dir(root, path);
     }
     if let Some(path) = env::var_os("STELE_CONTEXT_STORAGE_DIR") {
-        return Ok(PathBuf::from(path));
+        let p = PathBuf::from(path);
+        validate_storage_path(&p)?;
+        return Ok(p);
     }
     if let Some(root) = project_root {
-        return Ok(root.join(".stele-context"));
+        let default_dir = root.join(".stele-context");
+        if is_symlink_or_junction(&default_dir, None) {
+            return Err(format!(
+                "unsafe storage_dir '{}': symlink or junction rejected",
+                default_dir.display()
+            ));
+        }
+        return Ok(default_dir);
     }
     home_dir()
         .map(|home| home.join(".stele-context"))
         .ok_or_else(|| "HOME is unset and no project root was found".to_string())
 }
 
-/// Build a read-only `git` command that never takes optional locks or prompts
-/// for credentials (`--no-optional-locks` + `GIT_OPTIONAL_LOCKS=0`, PA-03 #144).
-pub(crate) fn git_readonly() -> std::process::Command {
-    let mut cmd = std::process::Command::new("git");
+/// Locate the system `git` binary strictly from fixed trusted OS paths (never
+/// consulting `PATH` and never executing `.cmd`/`.bat` shims).
+pub(crate) fn system_git() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let sys_dir = windows_system_dir()?;
+        let drive = windows_drive_prefix(&sys_dir)?;
+        let candidates = [
+            format!(r"{drive}\Program Files\Git\cmd\git.exe"),
+            format!(r"{drive}\Program Files\Git\mingw64\bin\git.exe"),
+            format!(r"{drive}\Program Files\Git\bin\git.exe"),
+            format!(r"{drive}\Program Files (x86)\Git\cmd\git.exe"),
+            format!(r"{drive}\Program Files (x86)\Git\bin\git.exe"),
+        ];
+        candidates.into_iter().map(PathBuf::from).find(|cand| {
+            std::fs::symlink_metadata(cand)
+                .map(|m| !is_symlink_or_junction(cand, Some(&m.file_type())) && m.is_file())
+                .unwrap_or(false)
+        })
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        const CANDIDATES: &[&str] = &[
+            "/usr/bin/git",
+            "/bin/git",
+            "/usr/local/bin/git",
+            "/opt/homebrew/bin/git",
+            "/run/current-system/sw/bin/git",
+        ];
+        for cand in CANDIDATES {
+            let path = Path::new(cand);
+            if let Ok(meta) = std::fs::metadata(path) {
+                if meta.is_file()
+                    && meta.uid() == 0
+                    && (meta.mode() & 0o022) == 0
+                    && (meta.mode() & 0o111) != 0
+                {
+                    return Some(path.to_path_buf());
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn windows_system_dir() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    }
+
+    let mut buf = vec![0u16; 260];
+    // SAFETY: `buf` is a writable UTF-16 buffer of `buf.len()` code units.
+    let mut len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 {
+        return None;
+    }
+    if (len as usize) >= buf.len() {
+        buf.resize(len as usize + 1, 0);
+        // SAFETY: `buf` was resized to the required UTF-16 length reported by Windows.
+        len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        if len == 0 || (len as usize) >= buf.len() {
+            return None;
+        }
+    }
+    Some(PathBuf::from(OsString::from_wide(&buf[..len as usize])))
+}
+
+#[cfg(windows)]
+fn windows_drive_prefix(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(format!("{}:", bytes[0] as char))
+    } else {
+        None
+    }
+}
+
+fn trusted_git_path(git_bin: &Path) -> std::ffi::OsString {
+    #[cfg(windows)]
+    {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Some(parent) = git_bin.parent() {
+            dirs.push(crate::velum::root::strip_verbatim_prefix(parent));
+        }
+        if let Some(sys_dir) = windows_system_dir() {
+            dirs.push(crate::velum::root::strip_verbatim_prefix(&sys_dir));
+        }
+        env::join_paths(dirs).unwrap_or_default()
+    }
+    #[cfg(not(windows))]
+    {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Some(parent) = git_bin.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+        dirs.push(PathBuf::from("/usr/bin"));
+        dirs.push(PathBuf::from("/bin"));
+        env::join_paths(dirs).unwrap_or_default()
+    }
+}
+
+const fn null_device() -> &'static str {
+    #[cfg(windows)]
+    {
+        "NUL"
+    }
+    #[cfg(not(windows))]
+    {
+        "/dev/null"
+    }
+}
+
+const fn nonexistent_git() -> &'static str {
+    #[cfg(windows)]
+    {
+        r"\\?\nonexistent-trusted-git.exe"
+    }
+    #[cfg(not(windows))]
+    {
+        "/nonexistent/trusted/git"
+    }
+}
+
+/// Build a hardened read-only `git` command using the trusted OS `git` binary:
+/// scrubs ALL inherited `GIT_*` env vars case-insensitively, pins `PATH` to
+/// trusted OS directories, disables system/global configs and `core.fsmonitor`,
+/// preserves safe Windows `core.autocrlf` when unset in local `.git/config`
+/// (`C2-E2E-1`), and never falls back to `PATH` `.cmd`/`.bat` shims (`C1-RT-4`).
+pub fn git_readonly() -> std::process::Command {
+    git_readonly_for(env::current_dir().ok().as_deref())
+}
+
+/// Repo-aware variant of [`git_readonly`] that checks `repo_root`'s local
+/// `.git/config` (including linked worktrees) before applying the trusted
+/// Windows `<GitInstallDir>/etc/gitconfig` `core.autocrlf` fallback (`C2-E2E-1`).
+pub fn git_readonly_in(repo_root: &Path) -> std::process::Command {
+    git_readonly_for(Some(repo_root))
+}
+
+fn git_readonly_for(repo_root: Option<&Path>) -> std::process::Command {
+    let git_bin = system_git();
+    let mut cmd = match &git_bin {
+        Some(path) => std::process::Command::new(crate::velum::root::strip_verbatim_prefix(path)),
+        None => std::process::Command::new(nonexistent_git()),
+    };
+    for (k, _) in env::vars_os() {
+        if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+            cmd.env_remove(&k);
+        }
+    }
+    if let Some(path) = &git_bin {
+        cmd.env("PATH", trusted_git_path(path));
+    }
     cmd.arg("--no-optional-locks")
-        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["-c", "core.fsmonitor=false"]);
+    #[cfg(windows)]
+    if let Some(val) = git_bin
+        .as_deref()
+        .and_then(|bin| system_gitconfig_autocrlf(bin, repo_root))
+    {
+        cmd.args(["-c", &format!("core.autocrlf={val}")]);
+    }
+    #[cfg(not(windows))]
+    let _ = (
+        repo_root,
+        system_gitconfig_autocrlf as fn(&Path, Option<&Path>) -> Option<&'static str>,
+    );
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null_device())
         .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Prevent git subprocesses spawned from background workers from allocating a console
+        // or leaking Windows Terminal ConPTY 0x800700e8 errors.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd
 }
 

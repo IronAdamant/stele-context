@@ -11,12 +11,17 @@
 //!   Wikifier's dashboard). Naming one explicitly still indexes it.
 
 use crate::gitignore::Gitignore;
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Hard recursion bound for directory walking (defense-in-depth alongside visited-dir tracking).
+const MAX_WALK_DEPTH: usize = 64;
+
 pub const SKIP_DIRS: &[&str] = &[
     ".git",
+    ".sigillum",
     ".hg",
     ".svn",
     "__pycache__",
@@ -167,9 +172,15 @@ pub fn expand(
             } else {
                 Vec::new()
             };
+            let canon_root = crate::root::resolved(path);
+            let mut visited = HashSet::new();
+            visited.insert(canon_root.clone());
             let mut found = Vec::new();
             let mut walk = Walk {
                 root: path,
+                canon_root,
+                visited,
+                depth: 0,
                 respect_gitignore,
                 extra_skip,
                 stack,
@@ -206,6 +217,9 @@ pub fn path_order(left: &str, right: &str) -> std::cmp::Ordering {
 
 struct Walk<'a> {
     root: &'a Path,
+    canon_root: PathBuf,
+    visited: HashSet<PathBuf>,
+    depth: usize,
     respect_gitignore: bool,
     extra_skip: &'a [String],
     stack: Vec<Ignore>,
@@ -214,6 +228,9 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     fn dir(&mut self, dir: &Path) -> io::Result<()> {
+        if self.depth >= MAX_WALK_DEPTH {
+            return Ok(());
+        }
         let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
         entries.sort_by_key(|entry| entry.file_name());
         // The listing answers what used to cost a stat per name per directory.
@@ -269,11 +286,24 @@ impl Walk<'_> {
             }
             let rel = normalize_under(self.root, &path);
             let file_type = entry.file_type()?;
+            // Never traverse symlinks or Windows NTFS junctions (blocks escape & cycles).
+            if crate::root::is_symlink_or_junction(&path, Some(&file_type)) {
+                continue;
+            }
             if file_type.is_dir() {
                 if ignored(&self.stack, &rel, true) {
                     continue;
                 }
-                self.dir(&path)?;
+                let Some(canon_dir) = crate::root::canonical_within_root(&self.canon_root, &path)
+                else {
+                    continue;
+                };
+                if self.visited.insert(canon_dir) {
+                    self.depth += 1;
+                    let res = self.dir(&path);
+                    self.depth -= 1;
+                    res?;
+                }
             } else if file_type.is_file() {
                 let ext = path
                     .extension()
@@ -286,7 +316,9 @@ impl Walk<'_> {
                 if ignored(&self.stack, &rel, false) {
                     continue;
                 }
-                self.out.push(rel);
+                if crate::root::canonical_within_root(&self.canon_root, &path).is_some() {
+                    self.out.push(rel);
+                }
             }
         }
         Ok(())

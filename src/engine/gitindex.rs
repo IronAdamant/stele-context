@@ -150,20 +150,32 @@ impl GitIndex {
             return None;
         }
         let count = be32(data, 8)? as usize;
-        let mut entries = HashMap::with_capacity(count);
+        // Every index entry holds at least 40 header bytes + oid + 2 flag bytes + 2 path/NUL bytes.
+        let min_entry_bytes = 40usize.checked_add(oid_len)?.checked_add(4)?;
+        let avail = data.len().checked_sub(12usize.checked_add(oid_len)?)?;
+        if count > avail / min_entry_bytes {
+            return None;
+        }
+        const MAX_PREALLOC: usize = 65_536;
+        let mut entries = HashMap::with_capacity(count.min(MAX_PREALLOC));
         let mut pos = 12usize;
         let mut previous: Vec<u8> = Vec::new();
         for _ in 0..count {
-            let mtime = (be32(data, pos + 8)?, be32(data, pos + 12)?);
-            let size = be32(data, pos + 36)?;
-            let oid = data.get(pos + 40..pos + 40 + oid_len)?.to_vec();
-            let flags = be16(data, pos + 40 + oid_len)?;
-            let mut name_at = pos + 40 + oid_len + 2;
+            let mtime = (
+                be32(data, pos.checked_add(8)?)?,
+                be32(data, pos.checked_add(12)?)?,
+            );
+            let size = be32(data, pos.checked_add(36)?)?;
+            let oid_start = pos.checked_add(40)?;
+            let oid_end = oid_start.checked_add(oid_len)?;
+            let oid = data.get(oid_start..oid_end)?.to_vec();
+            let flags = be16(data, oid_end)?;
+            let mut name_at = oid_end.checked_add(2)?;
             if flags & 0x4000 != 0 {
                 if version < 3 {
                     return None;
                 }
-                name_at += 2;
+                name_at = name_at.checked_add(2)?;
             }
             let stage = (flags >> 12) & 0x3;
             let name: Vec<u8> = if version == 4 {
@@ -176,13 +188,14 @@ impl GitIndex {
                 while byte & 0x80 != 0 {
                     byte = *data.get(at)?;
                     at += 1;
-                    strip = ((strip + 1) << 7) | (byte & 0x7f) as usize;
+                    strip = strip.checked_add(1)?.checked_shl(7)? | (byte & 0x7f) as usize;
                 }
                 let keep = previous.len().checked_sub(strip)?;
-                let end = at + data.get(at..)?.iter().position(|item| *item == 0)?;
+                let nul_rel = data.get(at..)?.iter().position(|item| *item == 0)?;
+                let end = at.checked_add(nul_rel)?;
                 let mut name = previous[..keep].to_vec();
                 name.extend_from_slice(&data[at..end]);
-                pos = end + 1;
+                pos = end.checked_add(1)?;
                 name
             } else {
                 let short = (flags & 0x0fff) as usize;
@@ -191,9 +204,11 @@ impl GitIndex {
                 } else {
                     data.get(name_at..)?.iter().position(|item| *item == 0)?
                 };
-                let name = data.get(name_at..name_at + len)?.to_vec();
+                let name_end = name_at.checked_add(len)?;
+                let name = data.get(name_at..name_end)?.to_vec();
                 // Entries are NUL-padded to a multiple of 8 bytes, at least one NUL.
-                pos += (name_at - pos + len + 8) & !7;
+                let entry_len = (name_at - pos).checked_add(len)?.checked_add(8)? & !7;
+                pos = pos.checked_add(entry_len)?;
                 name
             };
             if stage == 0 {

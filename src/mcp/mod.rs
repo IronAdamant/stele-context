@@ -5,15 +5,19 @@ use crate::contract::Response;
 use crate::engine::Engine;
 use crate::json::{self, Value};
 use crate::VERSION;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 
 /// Generates tools_*.json (a test keeps them current).
 #[cfg(test)]
 mod catalog;
 mod compact;
+pub(crate) mod fence;
 pub(crate) mod groups;
 pub(crate) mod hints;
 mod jobs;
+pub(crate) mod redact;
+mod redact_url;
+mod roots;
 #[cfg(test)]
 mod session_tests;
 mod signature;
@@ -137,6 +141,7 @@ pub fn serve_with(storage: Option<&std::path::Path>) -> Response {
     // AGENTS.md line is a warning in the initialize instructions.
     let cwd = std::env::current_dir().unwrap_or_default();
     let project = crate::root::detect_project_root(&cwd).unwrap_or_else(|| cwd.clone());
+    let startup_is_refused = crate::root::resolve_project_root(None, &cwd, false).is_err();
     let mut surface = match groups::Surface::open(&project) {
         Ok(surface) => surface,
         Err(line) => {
@@ -154,9 +159,10 @@ pub fn serve_with(storage: Option<&std::path::Path>) -> Response {
     let mut stdout = io::stdout();
     // 2.8 (#153): defer opening the on-disk store (and creating `.stele-context/store/lock`)
     // until a store already exists on disk or an explicit write/opt-in call arrives.
-    // The background thread still warms tools/list and finds host Python without touching
-    // `.stele-context/`, and opens the store eagerly only when a store already exists.
+    // Never open or index `$HOME` / filesystem root eagerly at startup (Field Review Bug 1).
     let mut engine: Option<Engine> = None;
+    // Dynamic multi-repo pool for calls passing `project_root` for another repository.
+    let mut root_pool = roots::RootPool::new();
     // 2.4: worktree overlays, and the worktree a server started inside a
     // linked git worktree answers for when that tree has no index of its
     // own (crate::engine::overlay::auto_worktree).
@@ -168,10 +174,14 @@ pub fn serve_with(storage: Option<&std::path::Path>) -> Response {
     let session_tree = std::env::var("STELE_WORKTREE_ROOT")
         .ok()
         .filter(|text| !text.trim().is_empty());
-    let auto = crate::engine::overlay::auto_worktree(&cwd, storage);
+    let auto = if startup_is_refused {
+        None
+    } else {
+        crate::engine::overlay::auto_worktree(&cwd, storage)
+    };
     let mut base: Option<Engine> = None;
     let mut base_opened = false;
-    let store_present_at_start = Engine::has_store(&cwd, storage);
+    let store_present_at_start = !startup_is_refused && Engine::has_store(&cwd, storage);
     let (sender, opened) = std::sync::mpsc::channel::<Option<Engine>>();
     let (warm_sender, warmed) = std::sync::mpsc::channel::<Vec<u8>>();
     let owned = storage.map(std::path::Path::to_path_buf);
@@ -201,15 +211,58 @@ pub fn serve_with(storage: Option<&std::path::Path>) -> Response {
         .is_ok();
     let agent = format!("stele-context-mcp-{}", std::process::id());
     let mut registered = false;
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    let mut reader = stdin.lock();
+    let mut raw_buf = Vec::new();
+    loop {
+        match roots::read_bounded_line(&mut reader, &mut raw_buf, roots::MAX_MCP_LINE_BYTES) {
+            Ok(roots::LineRead::Eof) | Err(_) => break,
+            Ok(roots::LineRead::TooLarge(id)) => {
+                send(
+                    &mut stdout,
+                    error_line(
+                        id.unwrap_or(Value::Null),
+                        -32600,
+                        "invalid request: line exceeds maximum size",
+                    ),
+                );
+                continue;
+            }
+            Ok(roots::LineRead::Line) => {}
+        }
+        let Ok(line) = std::str::from_utf8(&raw_buf) else {
+            send(
+                &mut stdout,
+                error_line(Value::Null, -32700, "parse error: invalid UTF-8"),
+            );
+            continue;
+        };
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(value) = json::parse(&line) else {
+        let Ok(value) = json::parse(line) else {
             send(&mut stdout, error_line(Value::Null, -32700, "parse error"));
             continue;
         };
+        if !matches!(value, Value::Object(_)) {
+            send(
+                &mut stdout,
+                error_line(Value::Null, -32600, "invalid request: expected JSON object"),
+            );
+            continue;
+        }
+        if let Some(raw_id) = field(&value, "id") {
+            if !roots::is_valid_jsonrpc_id(raw_id) {
+                send(
+                    &mut stdout,
+                    error_line(
+                        Value::Null,
+                        -32600,
+                        "Invalid Request: id must be a string, number, or null",
+                    ),
+                );
+                continue;
+            }
+        }
         let id = field(&value, "id").cloned().unwrap_or(Value::Null);
         let method = string_field(&value, "method");
         if method.is_empty() {
@@ -239,14 +292,12 @@ pub fn serve_with(storage: Option<&std::path::Path>) -> Response {
                 initialized = true;
                 let mut result = initialize(&params);
                 if let Value::Object(pairs) = &mut result {
-                    pairs.push((
-                        "instructions".to_string(),
-                        Value::string(format!(
-                            "{}\n{}",
-                            surface.instructions(&catalogue),
-                            usage(&hints::Hints::current(&project))
-                        )),
+                    let instr = fence::defang_all(&format!(
+                        "{}\n{}",
+                        surface.instructions(&catalogue),
+                        usage(&hints::Hints::current(&project))
                     ));
+                    pairs.push(("instructions".to_string(), Value::string(instr)));
                 }
                 result
             }
@@ -283,127 +334,199 @@ pub fn serve_with(storage: Option<&std::path::Path>) -> Response {
                     tool_result(&json::to_string(&value), true)
                 } else if let Some(why) = groups::active().hidden(&name) {
                     tool_result(&groups::active().refusal(&name, &why), true)
-                } else if let Some((main, tree)) = auto.as_ref().filter(|_| {
-                    crate::engine::overlay::WORKTREE_TOOLS.contains(&name.as_str())
-                        || name == "doctor"
-                }) {
-                    // 2.7/2.8: answer worktree reads from the main checkout's
-                    // index without ever opening or creating a store in the worktree.
-                    if !base_opened {
-                        base_opened = true;
-                        base = Engine::open_from(main.clone(), None).ok();
-                        if let Some(base) = base.as_mut() {
-                            base.release_store();
+                } else if STORELESS.contains(&name.as_str()) {
+                    call_ephemeral(&cwd, &project, storage, &name, &args, &mut jobs)
+                } else {
+                    // Field Review P0 Bug 1: validate active target root (per-call
+                    // `project_root` or startup `cwd`), hard-refusing `$HOME` and
+                    // filesystem roots unless `allow_home_root: true` is passed.
+                    let resolved_call = roots::resolve_call_root(&args, &cwd);
+                    let (target_root, explicit_root) = match resolved_call {
+                        Ok(pair) => pair,
+                        Err(reason) => {
+                            let answer = if name == "doctor" {
+                                tool_result(
+                                    &json::to_string(&roots::refused_home_doctor(&reason)),
+                                    false,
+                                )
+                            } else {
+                                tool_result(
+                                    &json::to_string(&Value::object(vec![
+                                        ("error", Value::string(reason)),
+                                        ("status", Value::string("refused_root")),
+                                        (
+                                            "health",
+                                            Value::string(
+                                                crate::velum::health::HealthState::Error.as_str(),
+                                            ),
+                                        ),
+                                    ])),
+                                    true,
+                                )
+                            };
+                            send(
+                                &mut stdout,
+                                json::to_string(&Value::object(vec![
+                                    ("jsonrpc", Value::string("2.0")),
+                                    ("id", id),
+                                    ("result", answer),
+                                ])),
+                            );
+                            continue;
                         }
+                    };
+                    let same_as_startup = !explicit_root
+                        || (!startup_is_refused
+                            && crate::root::resolved(&target_root)
+                                == crate::root::resolved(&project));
+                    if !same_as_startup {
+                        let result = call_for_project_root(
+                            &mut root_pool,
+                            &target_root,
+                            &agent,
+                            &name,
+                            &params,
+                            &args,
+                            &mut stdout,
+                        );
+                        send(
+                            &mut stdout,
+                            json::to_string(&Value::object(vec![
+                                ("jsonrpc", Value::string("2.0")),
+                                ("id", id),
+                                ("result", result),
+                            ])),
+                        );
+                        continue;
                     }
-                    // A refresh job of the main index holds its store: say
-                    // "building" instead of waiting for the whole job.
-                    let busy = busy_answer(&name, &mut jobs, base.as_ref());
-                    match (base.as_mut(), busy) {
-                        (Some(_), Some(busy)) => busy,
-                        (Some(main), None) => {
-                            let held = main.reacquire_store();
-                            let result = match held {
-                                Err(message) => tool_result(
+                    if let Some((main, tree)) = auto.as_ref().filter(|_| {
+                        crate::engine::overlay::WORKTREE_TOOLS.contains(&name.as_str())
+                            || name == "doctor"
+                    }) {
+                        // 2.7/2.8: answer worktree reads from the main checkout's
+                        // index without ever opening or creating a store in the worktree.
+                        if !base_opened {
+                            base_opened = true;
+                            base = Engine::open_from(main.clone(), None).ok();
+                            if let Some(base) = base.as_mut() {
+                                base.release_store();
+                            }
+                        }
+                        // A refresh job of the main index holds its store: say
+                        // non-error "indexing" instead of waiting for the whole job.
+                        let busy = busy_answer(&name, &mut jobs, base.as_ref());
+                        match (base.as_mut(), busy) {
+                            (Some(_), Some(busy)) => busy,
+                            (Some(main), None) => {
+                                let held = main.reacquire_store();
+                                let result = match held {
+                                    Err(message) => tool_result(
+                                        &json::to_string(&Value::object(vec![(
+                                            "error",
+                                            Value::string(message),
+                                        )])),
+                                        true,
+                                    ),
+                                    Ok(()) => tools_call_in(
+                                        Some(main),
+                                        &params,
+                                        &mut overlays,
+                                        Some(&tree.display().to_string()),
+                                        &mut jobs,
+                                    ),
+                                };
+                                main.release_store();
+                                result
+                            }
+                            (None, _) => tool_result(
+                                "{\"ok\":false,\"error\":{\"code\":\"storage\",\"message\":\"store did not open\"}}",
+                                true,
+                            ),
+                        }
+                    } else {
+                        let store_on_disk = Engine::has_store(&cwd, storage);
+                        let opted_in = store_on_disk || Engine::is_opted_in(&cwd, storage);
+                        let needs_disk = engine.is_some()
+                            || store_on_disk
+                            || is_write_call(&name, &args, opted_in);
+                        if !needs_disk {
+                            call_ephemeral(&cwd, &project, storage, &name, &args, &mut jobs)
+                        } else {
+                            if !registered {
+                                engine = if background && store_present_at_start {
+                                    opened.recv().ok().flatten()
+                                } else {
+                                    let mut opened = Engine::open(storage).ok();
+                                    if let Some(engine) = opened.as_mut() {
+                                        engine.release_store();
+                                    }
+                                    opened
+                                };
+                                if let Some(engine) = engine.as_mut() {
+                                    if !store_on_disk || name == "index" {
+                                        crate::root::ensure_git_exclude(&project, &engine.storage);
+                                    }
+                                    engine.remember_server_agent(&agent);
+                                    engine.register_server_agent();
+                                }
+                                registered = true;
+                            }
+                            // 2.6: index and job_status run jobs and manage the store
+                            // themselves; while a job holds the store, other tools
+                            // that read it answer non-error "indexing" instead of waiting.
+                            if name == "index" || name == "job_status" {
+                                let result = job_call(
+                                    engine.as_mut(),
+                                    &name,
+                                    &params,
+                                    &mut jobs,
+                                    &mut stdout,
+                                );
+                                send(
+                                    &mut stdout,
+                                    json::to_string(&Value::object(vec![
+                                        ("jsonrpc", Value::string("2.0")),
+                                        ("id", id),
+                                        ("result", result),
+                                    ])),
+                                );
+                                continue;
+                            }
+                            if let Some(busy) = busy_answer(&name, &mut jobs, engine.as_ref()) {
+                                send(
+                                    &mut stdout,
+                                    json::to_string(&Value::object(vec![
+                                        ("jsonrpc", Value::string("2.0")),
+                                        ("id", id),
+                                        ("result", busy),
+                                    ])),
+                                );
+                                continue;
+                            }
+                            // The store is held for one call at a time, so two agents'
+                            // servers (and the CLI) can share a project.
+                            let reacquired = engine.as_mut().map(Engine::reacquire_store);
+                            let result = match reacquired {
+                                Some(Err(message)) => tool_result(
                                     &json::to_string(&Value::object(vec![(
                                         "error",
                                         Value::string(message),
                                     )])),
                                     true,
                                 ),
-                                Ok(()) => tools_call_in(
-                                    Some(main),
+                                _ => tools_call_in(
+                                    engine.as_mut(),
                                     &params,
                                     &mut overlays,
-                                    Some(&tree.display().to_string()),
+                                    session_tree.as_deref(),
                                     &mut jobs,
                                 ),
                             };
-                            main.release_store();
+                            if let Some(engine) = engine.as_mut() {
+                                engine.release_store();
+                            }
                             result
                         }
-                        (None, _) => tool_result(
-                            "{\"ok\":false,\"error\":{\"code\":\"storage\",\"message\":\"store did not open\"}}",
-                            true,
-                        ),
-                    }
-                } else {
-                    let store_on_disk = Engine::has_store(&cwd, storage);
-                    let opted_in = store_on_disk || Engine::is_opted_in(&cwd, storage);
-                    let needs_disk =
-                        engine.is_some() || store_on_disk || is_write_call(&name, &args, opted_in);
-                    if !needs_disk {
-                        call_ephemeral(&cwd, &project, storage, &name, &args, &mut jobs)
-                    } else {
-                        if !registered {
-                            engine = if background && store_present_at_start {
-                                opened.recv().ok().flatten()
-                            } else {
-                                let mut opened = Engine::open(storage).ok();
-                                if let Some(engine) = opened.as_mut() {
-                                    engine.release_store();
-                                }
-                                opened
-                            };
-                            if let Some(engine) = engine.as_mut() {
-                                if !store_on_disk || name == "index" {
-                                    crate::root::ensure_git_exclude(&project, &engine.storage);
-                                }
-                                engine.remember_server_agent(&agent);
-                                engine.register_server_agent();
-                            }
-                            registered = true;
-                        }
-                        // 2.6: index and job_status run jobs and manage the store
-                        // themselves; while a job holds the store, other tools
-                        // that read it answer "building" instead of waiting.
-                        if name == "index" || name == "job_status" {
-                            let result =
-                                job_call(engine.as_mut(), &name, &params, &mut jobs, &mut stdout);
-                            send(
-                                &mut stdout,
-                                json::to_string(&Value::object(vec![
-                                    ("jsonrpc", Value::string("2.0")),
-                                    ("id", id),
-                                    ("result", result),
-                                ])),
-                            );
-                            continue;
-                        }
-                        if let Some(busy) = busy_answer(&name, &mut jobs, engine.as_ref()) {
-                            send(
-                                &mut stdout,
-                                json::to_string(&Value::object(vec![
-                                    ("jsonrpc", Value::string("2.0")),
-                                    ("id", id),
-                                    ("result", busy),
-                                ])),
-                            );
-                            continue;
-                        }
-                        // The store is held for one call at a time, so two agents'
-                        // servers (and the CLI) can share a project.
-                        let reacquired = engine.as_mut().map(Engine::reacquire_store);
-                        let result = match reacquired {
-                            Some(Err(message)) => tool_result(
-                                &json::to_string(&Value::object(vec![(
-                                    "error",
-                                    Value::string(message),
-                                )])),
-                                true,
-                            ),
-                            _ => tools_call_in(
-                                engine.as_mut(),
-                                &params,
-                                &mut overlays,
-                                session_tree.as_deref(),
-                                &mut jobs,
-                            ),
-                        };
-                        if let Some(engine) = engine.as_mut() {
-                            engine.release_store();
-                        }
-                        result
                     }
                 }
             }
@@ -426,6 +549,119 @@ pub fn serve_with(storage: Option<&std::path::Path>) -> Response {
         code: 0,
         stdout: Vec::new(),
     }
+}
+
+/// Route a tool call targeting an explicit `project_root` different from the
+/// server's startup repository, reusing a cached warm `Engine` in `root_pool`.
+fn call_for_project_root(
+    pool: &mut roots::RootPool,
+    target_root: &std::path::Path,
+    agent: &str,
+    name: &str,
+    params: &Value,
+    args: &Value,
+    stdout: &mut io::Stdout,
+) -> Value {
+    // S5: When `project_root` targets a linked git worktree that has no index of its
+    // own while the main checkout is indexed, answer via main's warm engine + worktree
+    // overlay without creating `.stele-context/` inside the worktree.
+    if let Some((main, tree)) = crate::engine::overlay::auto_worktree(target_root, None)
+        .filter(|_| crate::engine::overlay::WORKTREE_TOOLS.contains(&name) || name == "doctor")
+    {
+        let main_slot = pool.slot_mut(&main);
+        if !main_slot.registered {
+            let mut opened = Engine::open_from(main.clone(), None).ok();
+            if let Some(eng) = opened.as_mut() {
+                eng.remember_server_agent(agent);
+                eng.register_server_agent();
+                eng.release_store();
+            }
+            main_slot.engine = opened;
+            main_slot.registered = true;
+        }
+        if let Some(busy) = busy_answer(name, &mut main_slot.jobs, main_slot.engine.as_ref()) {
+            return busy;
+        }
+        let Some(main_eng) = main_slot.engine.as_mut() else {
+            return tool_result(
+                "{\"ok\":false,\"error\":{\"code\":\"storage\",\"message\":\"store did not open\"}}",
+                true,
+            );
+        };
+        let held = main_eng.reacquire_store();
+        let result = match held {
+            Err(message) => tool_result(
+                &json::to_string(&Value::object(vec![("error", Value::string(message))])),
+                true,
+            ),
+            Ok(()) => tools_call_in(
+                Some(main_eng),
+                params,
+                &mut main_slot.overlays,
+                Some(&tree.display().to_string()),
+                &mut main_slot.jobs,
+            ),
+        };
+        main_eng.release_store();
+        return result;
+    }
+
+    let slot = pool.slot_mut(target_root);
+    let root = slot.root.clone();
+    let cfg = crate::config::Config::load_at(Some(&root));
+    let storage = match crate::root::resolve_storage_dir(None, &cfg, Some(&root)) {
+        Ok(p) => p,
+        Err(message) => {
+            return tool_result(
+                &json::to_string(&Value::object(vec![("error", Value::string(message))])),
+                true,
+            );
+        }
+    };
+    let store_on_disk = crate::store::Store::exists_on_disk(&storage);
+    let opted_in =
+        store_on_disk || root.join(".stele-context.toml").is_file() || cfg.storage_dir.is_some();
+    let needs_disk = slot.engine.is_some() || store_on_disk || is_write_call(name, args, opted_in);
+    if !needs_disk {
+        return call_ephemeral(&root, &root, Some(&storage), name, args, &mut slot.jobs);
+    }
+    if !slot.registered {
+        let mut opened = Engine::open_at(root.clone(), storage.clone()).ok();
+        if let Some(eng) = opened.as_mut() {
+            if !store_on_disk || name == "index" {
+                crate::root::ensure_git_exclude(&root, &eng.storage);
+            }
+            eng.remember_server_agent(agent);
+            eng.register_server_agent();
+            eng.release_store();
+        }
+        slot.engine = opened;
+        slot.registered = true;
+    }
+    if name == "index" || name == "job_status" {
+        return job_call(slot.engine.as_mut(), name, params, &mut slot.jobs, stdout);
+    }
+    if let Some(busy) = busy_answer(name, &mut slot.jobs, slot.engine.as_ref()) {
+        return busy;
+    }
+    let reacquired = slot.engine.as_mut().map(Engine::reacquire_store);
+    let result = match reacquired {
+        Some(Err(message)) => tool_result(
+            &json::to_string(&Value::object(vec![("error", Value::string(message))])),
+            true,
+        ),
+        _ => tools_call_in(
+            slot.engine.as_mut(),
+            params,
+            &mut slot.overlays,
+            None,
+            &mut slot.jobs,
+        ),
+    };
+    if let Some(eng) = slot.engine.as_mut() {
+        eng.release_store();
+    }
+    result
 }
 
 /// True when a tool call mutates the store or opts an already-opted-in project
@@ -566,7 +802,7 @@ fn call_ephemeral(
                 }
             }
             let errored = only_error(&value);
-            tool_result(&json::to_string(&value), errored)
+            tool_result_for(name, &json::to_string(&value), errored)
         }
         Err(message) => {
             let mut pairs = vec![("error".to_string(), Value::string(&message))];
@@ -821,6 +1057,31 @@ fn tools_call_in(
         // The convention's one line, as the text of an isError result.
         return tool_result(&selection.refusal(&name, &why), true);
     }
+    if name != "doctor" {
+        if let Some(err) = engine.corrupt_error() {
+            let allow = (name == "clear" && flag(&args, "confirm"))
+                || (name == "index" && (flag(&args, "force_reindex") || flag(&args, "force")));
+            if !allow {
+                return tool_result(
+                    &json::to_string(&Value::object(vec![
+                        ("error", Value::string(format!("corrupt store: {err}"))),
+                        ("code", Value::string("corrupt_store")),
+                        (
+                            "health",
+                            Value::string(crate::velum::health::HealthState::Error.as_str()),
+                        ),
+                        (
+                            "hint",
+                            Value::string(
+                                "run index with force=true or `stele-context warm --force` to rebuild",
+                            ),
+                        ),
+                    ])),
+                    true,
+                );
+            }
+        }
+    }
     let tree = crate::engine::overlay::requested(&args).or_else(|| {
         default_tree
             .filter(|_| crate::engine::overlay::WORKTREE_TOOLS.contains(&name.as_str()))
@@ -886,7 +1147,7 @@ fn tools_call_in(
         }
     };
     engine.note_operation();
-    tool_result(&text, is_error)
+    tool_result_for(&name, &text, is_error)
 }
 
 /// Tools that read the index and would answer "nothing" from an empty one.
@@ -907,13 +1168,13 @@ pub(crate) const LOOKUPS: &[&str] = &[
 const STORELESS: &[&str] = &["detect_modality", "get_supported_formats"];
 
 /// Seconds a first lookup waits for the index it starts before it answers
-/// "building" (`STELE_FIRST_INDEX_WAIT_SECONDS`, default 10).
+/// non-error `"indexing"` (`STELE_FIRST_INDEX_WAIT_SECONDS`, default 5 s = 5000 ms).
 pub(crate) fn first_index_wait() -> std::time::Duration {
     let secs = std::env::var("STELE_FIRST_INDEX_WAIT_SECONDS")
         .ok()
         .and_then(|text| text.trim().parse::<f64>().ok())
         .filter(|secs| *secs >= 0.0)
-        .unwrap_or(10.0);
+        .unwrap_or(roots::DEFAULT_WAIT_MS as f64 / 1000.0);
     std::time::Duration::from_secs_f64(secs.min(3600.0))
 }
 
@@ -935,8 +1196,9 @@ fn asked_paths(name: &str, args: &Value) -> Vec<String> {
     paths
 }
 
-/// The answer to a call that came while the index is being built: an
-/// error naming the job, never an empty result.
+/// The answer to a call that came while the index is being built: a structured
+/// **non-error** JSON object (`status: "indexing"`, `health: "INDEXING"`,
+/// `isError: false`, Field Review P0 Bug 2) — never an MCP error!
 fn building_answer(tool: &str, job: &str, line: &str, hints: &hints::Hints) -> Value {
     building_answer_with(tool, job, line, hints, Vec::new())
 }
@@ -949,30 +1211,8 @@ fn building_answer_with(
     hints: &hints::Hints,
     extra: Vec<(&str, Value)>,
 ) -> Value {
-    let about = line
-        .split_once("about ")
-        .and_then(|(_, rest)| rest.strip_suffix(" left"))
-        .unwrap_or("a few seconds");
-    let tool_name = hints.name(tool);
-    let mut pairs = vec![
-            (
-                "error",
-                Value::string(format!(
-                    "started: about {about}; ask again with {tool_name} (job {job}: {line}; {tool_name} cannot answer yet because an answer now would miss files)."
-                )),
-            ),
-            ("status", Value::string("building")),
-            ("job_id", Value::string(job)),
-            (
-                "next",
-                Value::string(format!(
-                    "{} job_id=\"{job}\" waits until it ends (call it once); then call {tool_name} again.",
-                    hints.name("job_status"),
-                )),
-            ),
-    ];
-    pairs.extend(extra);
-    tool_result(&json::to_string(&Value::object(pairs)), true)
+    let body = roots::indexing_envelope(tool, job, line, hints, extra);
+    tool_result(&json::to_string(&body), false)
 }
 
 /// What `prepare_lookup` adds to the reply.
@@ -1026,6 +1266,14 @@ fn prepare_lookup(
     let project = engine.project_dir();
     let hints = hints::Hints::current(&project);
     let asked = asked_paths(name, args);
+    for path in &asked {
+        if let Err(message) = crate::root::validate_path_within_root(&project, path) {
+            return Err(tool_result(
+                &json::to_string(&Value::object(vec![("error", Value::string(message))])),
+                true,
+            ));
+        }
+    }
     if name == "get_context" && !in_worktree {
         // Cheap: index the asked files that the index lacks, then answer.
         let missing: Vec<String> = asked
@@ -1057,7 +1305,8 @@ fn prepare_lookup(
             Err(running) => running,
         };
         engine.release_store();
-        let waited = jobs.wait(&id, jobs.first_wait, |_| {});
+        let wait_budget = roots::call_wait_duration(args, jobs.first_wait);
+        let waited = jobs.wait(&id, wait_budget, |_| {});
         // Only an ended job has let go of the store; taking it back while
         // the job runs would wait for the whole build.
         if matches!(waited, jobs::Waited::Ended) {
@@ -1106,7 +1355,8 @@ fn prepare_lookup(
     // date too (2.7 skipped it, so an index that only worktrees used never
     // caught up); the overlay then re-checks the worktree's own files, and
     // stays small.
-    let mut prepared = refresh_before_lookup(engine, name, jobs, &hints)?;
+    let wait_budget = roots::call_wait_duration(args, jobs.first_wait);
+    let mut prepared = refresh_before_lookup(engine, name, jobs, &hints, wait_budget)?;
     if in_worktree {
         if prepared.behind.is_some() {
             prepared.refreshed = None;
@@ -1158,13 +1408,14 @@ fn refresh_before_lookup(
     name: &str,
     jobs: &mut jobs::Jobs,
     hints: &hints::Hints,
+    wait_budget: std::time::Duration,
 ) -> Result<Prepared, Value> {
     let drift = engine.drift();
     if drift.is_current() {
         return Ok(Prepared::default());
     }
     let fix = hints.index_call(&engine.refresh_fix_paths(&drift));
-    match engine.refresh(&drift, Some(jobs.first_wait)) {
+    match engine.refresh(&drift, Some(wait_budget)) {
         Ok(done) if done.finished => Ok(Prepared {
             refreshed: Some(done.note),
             ..Prepared::default()
@@ -1281,6 +1532,27 @@ fn job_call(
             paths = crate::engine::progress::source_folders(&engine.project_dir());
         }
         let force = flag(&args, "force_reindex") || flag(&args, "force");
+        if let Some(err) = engine.corrupt_error() {
+            if !force {
+                return tool_result(
+                    &json::to_string(&Value::object(vec![
+                        ("error", Value::string(format!("corrupt store: {err}"))),
+                        ("code", Value::string("corrupt_store")),
+                        (
+                            "health",
+                            Value::string(crate::velum::health::HealthState::Error.as_str()),
+                        ),
+                        (
+                            "hint",
+                            Value::string(
+                                "run index with force=true or `stele-context warm --force` to rebuild",
+                            ),
+                        ),
+                    ])),
+                    true,
+                );
+            }
+        }
         let agent = engine.server_agent().to_string();
         match jobs.start(engine, &paths, force, &agent, "index") {
             Ok(id) => id,
@@ -1387,13 +1659,22 @@ fn only_error(value: &Value) -> bool {
 }
 
 fn tool_result(text: &str, is_error: bool) -> Value {
-    let mut result = tool_text(text);
+    let redacted = redact::redact_secrets(text);
+    let safe = fence::defang_all(&redacted);
+    let mut result = tool_text(&safe);
     if is_error {
         if let Value::Object(pairs) = &mut result {
             pairs.push(("isError".to_string(), Value::Bool(true)));
         }
     }
     result
+}
+
+fn tool_result_for(name: &str, text: &str, is_error: bool) -> Value {
+    if !is_error && fence::is_fenced_read_tool(name) {
+        return tool_text(&fence::fence_stored_data(text));
+    }
+    tool_result(text, is_error)
 }
 
 /// "Unknown tool: X." plus the way forward: the mode that has it, a near
@@ -1430,9 +1711,23 @@ pub(crate) fn lite_tools() -> &'static [&'static str] {
     LITE
 }
 
-/// Run a tool for MCP or HTTP and apply the 2.2 compact defaults.
+/// Run a tool for MCP or HTTP, redacting high-confidence secrets on read
+/// outputs (`C1-RT-12`) both before and after the 2.2 compact defaults.
 pub(crate) fn dispatch(engine: &mut Engine, name: &str, args: &Value) -> Result<Value, String> {
-    run_tool(engine, name, args).map(|value| compact::apply(engine, name, args, value))
+    let read = fence::is_fenced_read_tool(name);
+    run_tool(engine, name, args).map(|value| {
+        let value = if read {
+            redact::redact_value(value)
+        } else {
+            value
+        };
+        let shaped = compact::apply(engine, name, args, value);
+        if read {
+            redact::redact_value(shaped)
+        } else {
+            shaped
+        }
+    })
 }
 
 fn run_tool(engine: &mut Engine, name: &str, args: &Value) -> Result<Value, String> {
@@ -1547,7 +1842,14 @@ fn run_tool(engine: &mut Engine, name: &str, args: &Value) -> Result<Value, Stri
                 flag(args, "include_edges"),
             )
         }
-        "find_definition" => Ok(engine.find_definition(&symbol)),
+        "find_definition" => Ok(engine.find_definition_with(
+            &symbol,
+            &crate::engine::DefOptions {
+                include_tests: tri_flag(args, "include_tests"),
+                cfg_gate: arg(args, "cfg_gate"),
+                kind_filter: arg(args, "kind_filter"),
+            },
+        )),
         "find_references" => Ok(engine.find_references_with(
             &symbol,
             &crate::engine::RefOptions {
@@ -1557,9 +1859,12 @@ fn run_tool(engine: &mut Engine, name: &str, args: &Value) -> Result<Value, Stri
                 // lists them all.
                 field_limit: compact::wants_full(args).then_some(0),
                 named_in: tri_flag(args, "named_in"),
+                include_tests: tri_flag(args, "include_tests"),
+                cfg_gate: arg(args, "cfg_gate"),
+                kind_filter: arg(args, "kind_filter"),
             },
         )),
-        "impact_radius" => Ok(engine.impact_radius_dir(
+        "impact_radius" => Ok(engine.impact_radius_filtered(
             &symbol,
             arg(args, "document_path").as_deref(),
             arg(args, "chunk_id").as_deref(),
@@ -1567,6 +1872,8 @@ fn run_tool(engine: &mut Engine, name: &str, args: &Value) -> Result<Value, Stri
             flag(args, "summary_mode"),
             tri_flag(args, "named_in"),
             arg(args, "direction").as_deref().unwrap_or("dependents"),
+            tri_flag(args, "include_tests"),
+            arg(args, "cfg_gate").as_deref(),
         )),
         "coupling" => Ok(engine.coupling_with_exclude(
             &path,

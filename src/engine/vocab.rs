@@ -305,6 +305,9 @@ mod tests {
             chunk_id: format!("{path}:0"),
             path: path.to_string(),
             chunk_index: 0,
+            item_kind: None,
+            cfg_test: false,
+            cfg_gates: Vec::new(),
         }
     }
 

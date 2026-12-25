@@ -197,27 +197,61 @@ impl Engine {
         self.store.state.symbols.clear();
         self.store.state.dynamic.clear();
         let chunks: Vec<_> = self.store.state.chunks.clone();
+        let mut rust_meta_cache: std::collections::HashMap<
+            String,
+            crate::symbols::rust_precision::RustFileAnalysis,
+        > = std::collections::HashMap::new();
         for chunk in &chunks {
             let ext = chunk
                 .language
                 .clone()
                 .unwrap_or_else(|| super::extension_of(&chunk.path).to_string());
+            let file_meta = if ext == "rs" {
+                Some(
+                    rust_meta_cache
+                        .entry(chunk.path.clone())
+                        .or_insert_with(|| {
+                            let abs = self.cwd.join(&chunk.path);
+                            std::fs::read_to_string(&abs)
+                                .map(|src| crate::symbols::rust_precision::analyze_file(&src))
+                                .unwrap_or_default()
+                        }),
+                )
+            } else {
+                None
+            };
             for hit in crate::symbols::extract_all(&ext, &chunk.content) {
                 let _id = self.take_symbol_id();
+                let abs_line = crate::chunk::lines::absolute(&chunk.line_map, hit.line);
+                let mut cfg_test = hit.cfg_test;
+                let mut cfg_gates = hit.cfg_gates;
+                if let Some(analysis) = file_meta.as_deref() {
+                    let lm = analysis.at(abs_line);
+                    cfg_test = cfg_test || lm.cfg_test;
+                    for g in lm.cfg_gates {
+                        if !cfg_gates.contains(&g) {
+                            cfg_gates.push(g);
+                        }
+                    }
+                }
                 self.store.state.symbols.push(crate::store::Symbol {
                     name: hit.name,
                     kind: hit.kind,
                     role: hit.role,
-                    line: crate::chunk::lines::absolute(&chunk.line_map, hit.line),
+                    line: abs_line,
                     container: hit.container,
                     chunk_id: chunk.id.clone(),
                     path: chunk.path.clone(),
                     chunk_index: 0,
+                    item_kind: hit.item_kind,
+                    cfg_test,
+                    cfg_gates,
                 });
             }
         }
         self.store.state.edges = crate::symbols::build_edges(&self.store.state.symbols);
         self.store.state.symbol_rules = crate::symbols::RULES;
+        self.query_cache.borrow_mut().clear();
         let documents = self.store.state.documents.len() as i64;
         let symbols = self.store.state.symbols.len() as i64;
         let edges = self.store.state.edges.len() as i64;
@@ -243,7 +277,7 @@ impl Engine {
                     }
                 }
             }
-            let preview: String = chunk.content.chars().take(200).collect();
+            let preview = crate::mcp::redact::redact_preview(&chunk.content, 200, "");
             let row = Value::object(vec![
                 ("chunk_id", Value::string(&chunk.id)),
                 ("staleness_score", Value::Float(chunk.staleness)),
@@ -402,14 +436,29 @@ impl Engine {
         let Some(root) = root else {
             return Value::object(vec![("cleaned", Value::Int(0))]);
         };
+        let canon_root = crate::root::resolved(&root);
         let (count, dirs) = stale_pycache(&root);
+        let mut cleaned = 0i64;
         for dir in dirs {
-            let _ = fs::remove_dir_all(dir);
+            let p = Path::new(&dir);
+            if p.file_name().and_then(|n| n.to_str()) != Some("__pycache__") {
+                continue;
+            }
+            if crate::root::is_symlink_or_junction(p, None) {
+                continue;
+            }
+            let Some(canon) = crate::root::canonical_within_root(&canon_root, p) else {
+                continue;
+            };
+            if fs::remove_dir_all(&canon).is_ok() {
+                cleaned += 1;
+            }
         }
+        let removed_files = if cleaned > 0 { count } else { 0 };
         Value::object(vec![
             ("stale_dirs", Value::Array(Vec::new())),
             ("total_stale_files", Value::Int(count)),
-            ("cleaned", Value::Int(count)),
+            ("cleaned", Value::Int(removed_files)),
         ])
     }
 
@@ -828,7 +877,7 @@ impl Engine {
         let Some(root) = root else {
             return Vec::new();
         };
-        let output = crate::root::git_readonly()
+        let output = crate::root::git_readonly_in(&root)
             .arg("-C")
             .arg(&root)
             .args(["status", "--porcelain", "-u"])
@@ -977,37 +1026,56 @@ fn canonical(name: &str) -> String {
 }
 
 fn stale_pycache(root: &Path) -> (i64, Vec<String>) {
+    const MAX_PYCACHE_DEPTH: usize = 64;
+    let canon_root = crate::root::resolved(root);
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(canon_root.clone());
     let mut count = 0i64;
     let mut dirs = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
         let Ok(read) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in read.flatten() {
             let path = entry.path();
-            if path.is_dir() {
-                if path.file_name().and_then(|n| n.to_str()) == Some("__pycache__") {
-                    let files = fs::read_dir(&path)
-                        .map(|it| {
-                            it.flatten()
-                                .filter(|e| {
-                                    e.path().extension().and_then(|x| x.to_str()) == Some("pyc")
-                                })
-                                .count()
-                        })
-                        .unwrap_or(0);
-                    if files > 0 {
-                        count += files as i64;
-                        dirs.push(path.display().to_string());
-                    }
-                } else if path
+            let ft = entry.file_type().ok();
+            // Never follow symlinks or Windows NTFS junctions (blocks escape & cycles).
+            if crate::root::is_symlink_or_junction(&path, ft.as_ref()) {
+                continue;
+            }
+            if !ft.is_some_and(|t| t.is_dir()) {
+                continue;
+            }
+            let Some(canon) = crate::root::canonical_within_root(&canon_root, &path) else {
+                continue;
+            };
+            if !visited.insert(canon.clone()) {
+                continue;
+            }
+            if path.file_name().and_then(|n| n.to_str()) == Some("__pycache__") {
+                let files = fs::read_dir(&canon)
+                    .map(|it| {
+                        it.flatten()
+                            .filter(|e| {
+                                let eft = e.file_type().ok();
+                                !crate::root::is_symlink_or_junction(&e.path(), eft.as_ref())
+                                    && e.path().extension().and_then(|x| x.to_str()) == Some("pyc")
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if files > 0 {
+                    count += files as i64;
+                    dirs.push(canon.display().to_string());
+                }
+            } else if depth < MAX_PYCACHE_DEPTH
+                && path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|name| !name.starts_with('.'))
-                {
-                    stack.push(path);
-                }
+            {
+                stack.push((canon, depth + 1));
             }
         }
     }

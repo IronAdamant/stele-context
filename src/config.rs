@@ -162,8 +162,15 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
+/// Maximum nesting depth for `.stele-context.toml` array values (prevents stack overflow).
+const MAX_CONFIG_DEPTH: usize = 64;
+
 fn parse_value(text: &str) -> Result<TomlValue, ()> {
-    if text.is_empty() {
+    parse_value_depth(text, 0)
+}
+
+fn parse_value_depth(text: &str, depth: usize) -> Result<TomlValue, ()> {
+    if depth > MAX_CONFIG_DEPTH || text.is_empty() {
         return Err(());
     }
     if text == "true" {
@@ -191,7 +198,7 @@ fn parse_value(text: &str) -> Result<TomlValue, ()> {
         }
         let mut items = Vec::new();
         for part in split_commas(inner) {
-            items.push(parse_value(part.trim())?);
+            items.push(parse_value_depth(part.trim(), depth + 1)?);
         }
         return Ok(TomlValue::Array(items));
     }

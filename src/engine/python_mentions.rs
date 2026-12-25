@@ -47,7 +47,7 @@ impl Engine {
                     ("line_number", Value::Int(line)),
                     (
                         "content_preview",
-                        Value::string(chunk.content.chars().take(200).collect::<String>()),
+                        Value::string(crate::mcp::redact::redact_preview(&chunk.content, 200, "")),
                     ),
                     ("dynamic", Value::Bool(false)),
                 ]));

@@ -36,7 +36,7 @@ pub fn dispatch(args: &[String]) -> Response {
 
 fn dispatch_as(args: &[String], exiting: bool) -> Response {
     if invoked_as_mcp() {
-        return crate::mcp::serve();
+        return dispatch_mcp_args(args);
     }
     match parse(args) {
         Ok(mut parsed) => {
@@ -47,6 +47,38 @@ fn dispatch_as(args: &[String], exiting: bool) -> Response {
             "",
             EXIT_USAGE,
             ErrorBody::new("usage", message, "run stele-context --help"),
+        ),
+    }
+}
+
+/// Handle CLI arguments when invoked as `stele-context-mcp` so `--help`,
+/// `--version`, and unknown flags exit cleanly without blocking on stdin.
+pub fn dispatch_mcp_args(args: &[String]) -> Response {
+    match args {
+        [] => crate::mcp::serve(),
+        [flag] if flag == "--help" || flag == "-h" => Response::text(
+            0,
+            &format!(
+                "stele-context-mcp {VERSION} - MCP stdio server for stele-context\nUsage: stele-context-mcp [--storage-dir PATH] [--help | --version]"
+            ),
+        ),
+        [flag] if flag == "--version" || flag == "-V" => {
+            Response::text(0, &format!("stele-context-mcp {VERSION}"))
+        }
+        [flag, dir] if flag == "--storage-dir" && !dir.trim().is_empty() => {
+            crate::mcp::serve_with(Some(std::path::Path::new(dir)))
+        }
+        _ => Response::failure(
+            "stele-context-mcp",
+            EXIT_USAGE,
+            ErrorBody::new(
+                "usage",
+                format!(
+                    "unexpected argument(s) for stele-context-mcp: {}",
+                    args.join(" ")
+                ),
+                "run stele-context-mcp --help",
+            ),
         ),
     }
 }
@@ -102,6 +134,22 @@ struct Parsed {
     cwd: Option<PathBuf>,
     /// 2.4 `--worktree PATH`: answer a read command for that git worktree.
     worktree: Option<String>,
+    /// Field Review Bug 1: per-call `--project-root PATH` & `--allow-home-root`.
+    project_root: Option<PathBuf>,
+    allow_home_root: bool,
+    /// Field Review Bug 2: `--warm`, `--background`, `--wait-ms N`.
+    warm: bool,
+    background: bool,
+    wait_ms: Option<u64>,
+    /// Field Review Bug 3: `--verbose` opt-in full payload.
+    verbose: bool,
+    /// Idea 1.6 `diff-constants --ref PATH --target PATH`.
+    ref_path: Option<PathBuf>,
+    target_path: Option<PathBuf>,
+    /// Rust-native precision filters.
+    include_tests: Option<bool>,
+    cfg_gate: Option<String>,
+    kind_filter: Option<String>,
     /// The process exits right after this reply (`run`, not `dispatch`):
     /// the engine's memory is left to the exit instead of being freed one
     /// allocation at a time first (2.7). The store lock goes with the
@@ -117,17 +165,65 @@ impl Parsed {
         if self.help && self.command.is_none() {
             return Response::text(0, &help_text());
         }
-        let Some(command) = self.command.clone() else {
+        // Top-level `stele-context --warm` alias for `stele-context warm`.
+        let effective_command = if self.command.is_none() && self.warm {
+            Some("warm".to_string())
+        } else {
+            self.command.clone()
+        };
+        let Some(command) = effective_command else {
             return Response::text(0, &help_text());
         };
         if self.help {
             return Response::text(0, &help_text());
         }
+        if command == "diff-constants" {
+            return crate::diff_constants::cli(
+                self.ref_path.as_deref(),
+                self.target_path.as_deref(),
+                self.human,
+            );
+        }
+        if command == "warm" || (command == "index" && self.warm) {
+            let base_cwd = match self.cwd.clone() {
+                Some(path) => path,
+                None => match env::current_dir() {
+                    Ok(path) => path,
+                    Err(err) => {
+                        return Response::failure(
+                            "warm",
+                            EXIT_ERROR,
+                            ErrorBody::new("storage", format!("cwd: {err}"), "pass --project-root"),
+                        );
+                    }
+                },
+            };
+            return crate::warm::run(crate::warm::WarmOptions {
+                cwd: &base_cwd,
+                project_root: self.project_root.as_deref(),
+                allow_home_root: self.allow_home_root,
+                storage_flag: self.storage.as_deref(),
+                background: self.background,
+                wait_ms: self.wait_ms,
+                force: self.force,
+                human: self.human,
+            });
+        }
         if command == "doctor" {
-            return doctor::report(self.storage.as_deref(), self.human);
+            return doctor::report_with(
+                self.storage.as_deref(),
+                self.project_root.as_deref(),
+                self.allow_home_root,
+                self.human,
+            );
         }
         if command == "ready" {
-            return crate::readiness::cli(self.storage.as_deref(), self.json);
+            return crate::readiness::cli_with(
+                self.storage.as_deref(),
+                self.project_root.as_deref(),
+                self.allow_home_root,
+                self.json,
+            );
         }
         if command == "serve-mcp" {
             return crate::mcp::serve_with(self.storage.as_deref());
@@ -149,7 +245,7 @@ impl Parsed {
                 }
             }
         }
-        let cwd = match self.cwd.clone() {
+        let base_cwd = match self.cwd.clone() {
             Some(path) => path,
             None => match env::current_dir() {
                 Ok(path) => path,
@@ -161,6 +257,43 @@ impl Parsed {
                     );
                 }
             },
+        };
+        // Field Review P0 Bug 1: validate active target directory (`--project-root`
+        // or CWD), hard-refusing `$HOME` / filesystem root unless `--allow-home-root`.
+        let cwd = if self.project_root.is_some() {
+            match crate::root::resolve_project_root(
+                self.project_root.as_deref(),
+                &base_cwd,
+                self.allow_home_root,
+            ) {
+                Ok(root) => root,
+                Err(message) => {
+                    return Response::failure(
+                        &command,
+                        EXIT_ERROR,
+                        ErrorBody::new(
+                            "refused_root",
+                            message,
+                            "pass --project-root <git-repo> or --allow-home-root",
+                        ),
+                    );
+                }
+            }
+        } else {
+            if let Err(message) =
+                crate::velum::root::validate_root_path(&base_cwd, self.allow_home_root)
+            {
+                return Response::failure(
+                    &command,
+                    EXIT_ERROR,
+                    ErrorBody::new(
+                        "refused_root",
+                        message.to_string(),
+                        "pass --project-root <git-repo> or --allow-home-root",
+                    ),
+                );
+            }
+            base_cwd
         };
         // 2.7: in a linked git worktree with no index of its own, a read
         // command answers from the main checkout's index plus an overlay of
@@ -257,6 +390,24 @@ impl Parsed {
                 );
             }
         };
+        // Fail closed on corrupt/truncated snapshot.json for every read/query
+        // command unless the caller explicitly forces a rebuild (`index --force`
+        // or `clear --confirm`). Never silently return 0 docs or overwrite!
+        if let Some(err) = engine.corrupt_error() {
+            let allow_repair =
+                (command == "index" && self.force) || (command == "clear" && self.confirm);
+            if !allow_repair {
+                return Response::failure(
+                    &command,
+                    EXIT_ERROR,
+                    ErrorBody::new(
+                        "corrupt_store",
+                        format!("corrupt store: {err}"),
+                        "run `stele-context warm --force` or `stele-context index --force` to rebuild",
+                    ),
+                );
+            }
+        }
         if !store_on_disk && !readonly_cli && auto_tree.is_none() {
             crate::root::ensure_git_exclude(&engine.project_dir(), &engine.storage);
         }
@@ -568,7 +719,14 @@ impl Parsed {
                 self.compact.unwrap_or(true),
                 self.max_result_tokens,
             ),
-            "find-definition" => Ok(engine.find_definition(positional)),
+            "find-definition" => Ok(engine.find_definition_with(
+                positional,
+                &crate::engine::DefOptions {
+                    include_tests: self.include_tests,
+                    cfg_gate: self.cfg_gate.clone(),
+                    kind_filter: self.kind_filter.clone(),
+                },
+            )),
             "find-references" => Ok(engine.find_references_with(
                 positional,
                 &crate::engine::RefOptions {
@@ -576,10 +734,13 @@ impl Parsed {
                     owner: self.owner.clone(),
                     field_limit: self.limit,
                     named_in: self.named_in,
+                    include_tests: self.include_tests,
+                    cfg_gate: self.cfg_gate.clone(),
+                    kind_filter: self.kind_filter.clone(),
                 },
             )),
             "impact-radius" => {
-                let value = engine.impact_radius_dir(
+                let value = engine.impact_radius_filtered(
                     self.symbol.as_deref().unwrap_or(positional),
                     self.document.as_deref(),
                     self.chunk_id.as_deref(),
@@ -587,6 +748,8 @@ impl Parsed {
                     self.summary_mode,
                     self.named_in,
                     self.direction.as_deref().unwrap_or("dependents"),
+                    self.include_tests,
+                    self.cfg_gate.as_deref(),
                 );
                 if let Some(message) = error_only_message(&value) {
                     Err(message)
@@ -755,6 +918,17 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         ann_type: None,
         note_body: None,
         worktree: None,
+        project_root: None,
+        allow_home_root: false,
+        warm: false,
+        background: false,
+        wait_ms: None,
+        verbose: false,
+        ref_path: None,
+        target_path: None,
+        include_tests: None,
+        cfg_gate: None,
+        kind_filter: None,
         cwd: None,
         exiting: false,
     };
@@ -764,6 +938,40 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         let arg = &args[index];
         if let Some(value) = arg.strip_prefix("--storage-dir=") {
             parsed.storage = Some(PathBuf::from(value));
+            index += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--project-root=") {
+            parsed.project_root = Some(PathBuf::from(value));
+            index += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--ref=") {
+            parsed.ref_path = Some(PathBuf::from(value));
+            index += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--target=") {
+            parsed.target_path = Some(PathBuf::from(value));
+            index += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--wait-ms=") {
+            parsed.wait_ms = Some(
+                value
+                    .parse()
+                    .map_err(|_| "--wait-ms needs an integer".to_string())?,
+            );
+            index += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--cfg-gate=") {
+            parsed.cfg_gate = Some(value.to_string());
+            index += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--kind=") {
+            parsed.kind_filter = Some(value.to_string());
             index += 1;
             continue;
         }
@@ -787,6 +995,24 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 "--help" | "-h" => parsed.help = true,
                 "--human" => parsed.human = true,
                 "--json" => parsed.json = true,
+                "--warm" => parsed.warm = true,
+                "--force" | "--force-reindex" => parsed.force = true,
+                "--background" | "--detach" => parsed.background = true,
+                "--allow-home-root" => parsed.allow_home_root = true,
+                "--verbose" => {
+                    parsed.verbose = true;
+                    parsed.compact = Some(false);
+                }
+                "--project-root" => {
+                    parsed.project_root = Some(PathBuf::from(take_value(args, &mut index)?))
+                }
+                "--wait-ms" => {
+                    parsed.wait_ms = Some(
+                        take_value(args, &mut index)?
+                            .parse()
+                            .map_err(|_| "--wait-ms needs an integer".to_string())?,
+                    );
+                }
                 "--storage-dir" => {
                     parsed.storage = Some(PathBuf::from(take_value(args, &mut index)?))
                 }
@@ -806,7 +1032,34 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 "--help" | "-h" => parsed.help = true,
                 "--human" => parsed.human = true,
                 "--json" => parsed.json = true,
+                "--warm" => parsed.warm = true,
                 "--force" | "--force-reindex" => parsed.force = true,
+                "--background" | "--detach" => parsed.background = true,
+                "--allow-home-root" => parsed.allow_home_root = true,
+                "--verbose" => {
+                    parsed.verbose = true;
+                    parsed.compact = Some(false);
+                }
+                "--no-tests" | "--exclude-tests" => parsed.include_tests = Some(false),
+                "--include-tests" => parsed.include_tests = Some(true),
+                "--cfg-gate" => parsed.cfg_gate = Some(take_value(args, &mut index)?),
+                "--kind" | "--kind-filter" => {
+                    parsed.kind_filter = Some(take_value(args, &mut index)?)
+                }
+                "--project-root" => {
+                    parsed.project_root = Some(PathBuf::from(take_value(args, &mut index)?))
+                }
+                "--wait-ms" => {
+                    parsed.wait_ms = Some(
+                        take_value(args, &mut index)?
+                            .parse()
+                            .map_err(|_| "--wait-ms needs an integer".to_string())?,
+                    );
+                }
+                "--ref" => parsed.ref_path = Some(PathBuf::from(take_value(args, &mut index)?)),
+                "--target" if parsed.command.as_deref() == Some("diff-constants") => {
+                    parsed.target_path = Some(PathBuf::from(take_value(args, &mut index)?))
+                }
                 "--summary-mode" => parsed.summary_mode = true,
                 "--all-languages" => parsed.all_languages = true,
                 "--named-in" => parsed.named_in = Some(true),
@@ -998,7 +1251,9 @@ Usage:
 
 Commands:
   doctor              Health, storage, and index status
-  ready [--json]      Is the index ready: one line (state, summary, the fix)
+  ready [--json]      Is the index ready: one line (state, health, summary, fix)
+  warm [--background] Fast incremental index warm (also `stele-context --warm`)
+  diff-constants      Compare Rust/C/C++ constants/enums (--ref PATH --target PATH)
   index [PATH...]     Chunk and store files. Unchanged files are skipped
   remove PATH         Drop one document from the store
   detect              Compare mtime and size. New files are listed

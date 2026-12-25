@@ -63,6 +63,9 @@ pub(super) fn emit(
         role: role.to_string(),
         line,
         container,
+        item_kind: None,
+        cfg_test: false,
+        cfg_gates: Vec::new(),
     });
 }
 

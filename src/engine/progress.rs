@@ -53,12 +53,15 @@ impl Progress {
         heartbeat: Option<&Path>,
     ) -> Progress {
         let started = Instant::now();
+        let deadline = started
+            .checked_add(limit)
+            .unwrap_or_else(|| started + Duration::from_secs(3600));
         Progress {
             job_id: job_id.to_string(),
             paths: paths.to_vec(),
             started,
             started_at: now_secs(),
-            deadline: started + limit,
+            deadline,
             total: AtomicUsize::new(0),
             done: AtomicUsize::new(0),
             cancel: AtomicBool::new(false),

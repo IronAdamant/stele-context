@@ -7,6 +7,9 @@ mod csharp;
 mod edges;
 mod javascript;
 mod javascript_prepass;
+pub mod rust_cfg;
+pub mod rust_impls;
+pub mod rust_precision;
 mod rust_refs;
 mod source;
 mod swift;
@@ -24,6 +27,13 @@ pub struct Hit {
     pub role: String,
     pub line: u32,
     pub container: Option<String>,
+    /// Rust-native item discriminator (`fn`, `struct`, `enum`, `trait`, `type`,
+    /// `const`, `static`, `trait_impl`, `inherent_impl`, `field`, etc.).
+    pub item_kind: Option<String>,
+    /// True when the item or reference lives under `#[cfg(test)]` / `#[test]`.
+    pub cfg_test: bool,
+    /// Platform/feature `#[cfg(...)]` gates active at this hit (e.g. `windows`, `not(windows)`).
+    pub cfg_gates: Vec<String>,
 }
 
 pub(crate) use edges::build as build_edges;
@@ -34,8 +44,10 @@ pub(crate) use edges::build as build_edges;
 /// method calls, macro invocations, `macro_rules!` and the definitions the
 /// line patterns miss. 2: 2.5 adds struct and enum-variant fields
 /// (`field`), field accesses (`field_access`) and struct literal and
-/// pattern fields (`struct_field`).
-pub const RULES: i64 = 2;
+/// pattern fields (`struct_field`). 3: Rust-native precision (comment/string
+/// immunity, `trait_impl`/`inherent_impl` distinction, `item_kind`,
+/// `cfg_test`, and platform `cfg_gates`).
+pub const RULES: i64 = 3;
 
 pub(crate) use rust_refs::Use as RustUse;
 
@@ -79,17 +91,23 @@ pub fn extract(extension: &str, content: &str) -> Vec<Hit> {
 /// (`rust_refs`). The empty name 1.5.2 records for `use a::{..}` is dropped.
 /// The index uses this; `extract` stays 1.5.2's, checked by the goldens.
 pub fn extract_all(extension: &str, content: &str) -> Vec<Hit> {
-    let mut hits = extract(extension, content);
     let ext = extension
         .strip_prefix('.')
         .unwrap_or(extension)
         .to_ascii_lowercase();
     if ext == "rs" {
+        // Strip comments and string/char literals BEFORE running the base
+        // Rust extractor so commented-out items and string literals NEVER
+        // become symbol definitions or references.
+        let stripped: String = rust_refs::strip(content).into_iter().collect();
+        let mut hits = extract("rs", &stripped);
         hits.retain(|hit| !hit.name.is_empty());
         let extra = rust_refs::extra(content, &hits);
         hits.extend(extra);
+        rust_impls::enrich_rust_hits(content, &mut hits);
+        return hits;
     }
-    hits
+    extract(extension, content)
 }
 
 fn from_python(content: &str) -> Vec<Hit> {
@@ -101,6 +119,9 @@ fn from_python(content: &str) -> Vec<Hit> {
             role: hit.role.to_string(),
             line: hit.line,
             container: hit.container,
+            item_kind: None,
+            cfg_test: false,
+            cfg_gates: Vec::new(),
         })
         .collect()
 }

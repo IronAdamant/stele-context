@@ -22,9 +22,10 @@ const REFERENCE_CHARS: usize = 100;
 
 pub(crate) fn wants_full(args: &Value) -> bool {
     matches!(field(args, "full"), Some(Value::Bool(true)))
+        || matches!(field(args, "verbose"), Some(Value::Bool(true)))
 }
 
-/// Trim the result of `tool` unless the call asked for `full`.
+/// Trim the result of `tool` unless the call asked for `full` or `verbose`.
 pub(crate) fn apply(
     engine: &crate::engine::Engine,
     tool: &str,
@@ -32,7 +33,7 @@ pub(crate) fn apply(
     value: Value,
 ) -> Value {
     let full = wants_full(args);
-    match tool {
+    let shaped = match tool {
         "find_definition" => definitions(engine, value, full, limit(args)),
         "find_references" if !full => reference_lines(engine, value),
         "index" if !full => index(value),
@@ -59,7 +60,8 @@ pub(crate) fn apply(
             other => other,
         }),
         _ => value,
-    }
+    };
+    super::roots::shape_compact_value(tool, args, shaped)
 }
 
 fn limit(args: &Value) -> Option<usize> {
@@ -304,12 +306,7 @@ fn names(line: &str, symbol: &str) -> bool {
 }
 
 fn cut(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max).collect();
-    out.push('\u{2026}');
-    out
+    super::redact::redact_preview(text, max, "\u{2026}")
 }
 
 /// agent_grep grouped by file: a match does not repeat the group's file.

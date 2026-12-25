@@ -192,6 +192,9 @@ pub(super) fn extra(content: &str, base: &[Hit]) -> Vec<Hit> {
             role: "reference".to_string(),
             line,
             container: None,
+            item_kind: None,
+            cfg_test: false,
+            cfg_gates: Vec::new(),
         });
     };
     let mut defined_now: HashSet<(String, u32)> = defined.clone();
@@ -210,6 +213,9 @@ pub(super) fn extra(content: &str, base: &[Hit]) -> Vec<Hit> {
             role: "definition".to_string(),
             line,
             container,
+            item_kind: None,
+            cfg_test: false,
+            cfg_gates: Vec::new(),
         });
     };
     let enclosing = enclosing_opens(&tokens);
@@ -997,13 +1003,13 @@ fn literal_regions(content: &str) -> (Vec<char>, Vec<(usize, usize, bool)>) {
             index = at;
             continue;
         }
-        // Raw strings: r"..", r#".."#, br#".."#.
-        if (ch == 'r' || (ch == 'b' && next == Some('r')))
+        // Raw strings: r"..", r#".."#, br#".."#, cr#".."#.
+        if (ch == 'r' || ((ch == 'b' || ch == 'c') && next == Some('r')))
             && !index
                 .checked_sub(1)
                 .is_some_and(|before| chars[before].is_alphanumeric() || chars[before] == '_')
         {
-            let mut at = index + if ch == 'b' { 2 } else { 1 };
+            let mut at = index + if ch == 'r' { 1 } else { 2 };
             let mut hashes = 0usize;
             while chars.get(at) == Some(&'#') {
                 hashes += 1;
@@ -1029,6 +1035,12 @@ fn literal_regions(content: &str) -> (Vec<char>, Vec<(usize, usize, bool)>) {
                 continue;
             }
         }
+        // Char and byte-char literals ('a', '\'', '"', b'"', '\u{..}'), never lifetimes ('a).
+        if let Some(end) = super::rust_cfg::skip_char_literal(&chars, index) {
+            regions.push((index, end, true));
+            index = end;
+            continue;
+        }
         if ch == '"' {
             let mut at = index + 1;
             while at < chars.len() && chars[at] != '"' {
@@ -1041,25 +1053,6 @@ fn literal_regions(content: &str) -> (Vec<char>, Vec<(usize, usize, bool)>) {
             regions.push((index, end, true));
             index = end;
             continue;
-        }
-        if ch == '\'' {
-            // A char literal ('a', '\n', '\u{..}'), not a lifetime ('a).
-            let close = if next == Some('\\') {
-                chars[index + 2..]
-                    .iter()
-                    .take(12)
-                    .position(|item| *item == '\'')
-                    .map(|at| index + 2 + at)
-            } else if chars.get(index + 2) == Some(&'\'') {
-                Some(index + 2)
-            } else {
-                None
-            };
-            if let Some(close) = close {
-                regions.push((index, close + 1, true));
-                index = close + 1;
-                continue;
-            }
         }
         index += 1;
     }

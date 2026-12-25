@@ -5,8 +5,15 @@
 //! lookaround and backreferences with a structured error; chunk and symbol
 //! patterns are trusted and may use the features they were written with.
 
+mod eval;
+
+pub use eval::find_at;
+
+/// Maximum group/expression nesting depth allowed while parsing a regex pattern.
+const MAX_REGEX_DEPTH: usize = 64;
+
 #[derive(Clone, Debug)]
-enum Node {
+pub(super) enum Node {
     Empty,
     Lit(char),
     Any,
@@ -43,7 +50,7 @@ enum Node {
 }
 
 #[derive(Clone, Debug)]
-enum ClassPart {
+pub(super) enum ClassPart {
     Char(char),
     Range(char, char),
     Word,
@@ -53,8 +60,8 @@ enum ClassPart {
 
 #[derive(Clone, Debug)]
 pub struct Regex {
-    root: Node,
-    groups: usize,
+    pub(super) root: Node,
+    pub(super) groups: usize,
     lookaround: bool,
     backref: bool,
 }
@@ -78,6 +85,7 @@ impl Regex {
             chars: pattern.chars().collect(),
             index: 0,
             groups: 0,
+            depth: 0,
             lookaround: false,
             backref: false,
         };
@@ -118,12 +126,29 @@ impl Regex {
     pub fn search(&self, text: &str) -> Option<Match> {
         self.find_iter(text).into_iter().next()
     }
+
+    pub fn find_iter_bt(&self, text: &str) -> Vec<Match> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos <= chars.len() {
+            if let Some(found) = eval::find_at_chars(self, &chars, pos) {
+                let end = found.end;
+                out.push(found);
+                pos = if end == pos { pos + 1 } else { end };
+            } else {
+                pos += 1;
+            }
+        }
+        out
+    }
 }
 
 struct Parser {
     chars: Vec<char>,
     index: usize,
     groups: usize,
+    depth: usize,
     lookaround: bool,
     backref: bool,
 }
@@ -251,6 +276,16 @@ impl Parser {
     }
 
     fn group(&mut self) -> Result<Node, RegexError> {
+        if self.depth >= MAX_REGEX_DEPTH {
+            return Err(self.error("maximum regex nesting depth exceeded"));
+        }
+        self.depth += 1;
+        let res = self.group_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn group_inner(&mut self) -> Result<Node, RegexError> {
         if self.peek() == Some('?') {
             self.bump();
             return self.extension();
@@ -370,256 +405,6 @@ impl Parser {
     }
 }
 
-fn atom_end(node: &Node, text: &[char], pos: usize) -> Option<usize> {
-    match node {
-        Node::Empty => Some(pos),
-        Node::Lit(ch) => (text.get(pos) == Some(ch)).then_some(pos + 1),
-        Node::Any => text.get(pos).filter(|ch| **ch != '\n').map(|_| pos + 1),
-        Node::Class { negated, parts } => {
-            let ch = *text.get(pos)?;
-            (class_hit(ch, parts) != *negated).then_some(pos + 1)
-        }
-        Node::Word => text.get(pos).filter(|ch| is_word(**ch)).map(|_| pos + 1),
-        Node::NotWord => text.get(pos).filter(|ch| !is_word(**ch)).map(|_| pos + 1),
-        Node::Space => text
-            .get(pos)
-            .filter(|ch| ch.is_whitespace())
-            .map(|_| pos + 1),
-        Node::NotSpace => text
-            .get(pos)
-            .filter(|ch| !ch.is_whitespace())
-            .map(|_| pos + 1),
-        Node::Digit => text
-            .get(pos)
-            .filter(|ch| ch.is_ascii_digit())
-            .map(|_| pos + 1),
-        Node::NotDigit => text
-            .get(pos)
-            .filter(|ch| !ch.is_ascii_digit())
-            .map(|_| pos + 1),
-        Node::Bound => is_boundary(text, pos).then_some(pos),
-        Node::NotBound => (!is_boundary(text, pos)).then_some(pos),
-        Node::Start => (pos == 0).then_some(pos),
-        Node::End => {
-            (pos == text.len() || (pos + 1 == text.len() && text[pos] == '\n')).then_some(pos)
-        }
-        _ => None,
-    }
-}
-
-fn class_hit(ch: char, parts: &[ClassPart]) -> bool {
-    parts.iter().any(|part| match part {
-        ClassPart::Char(expected) => ch == *expected,
-        ClassPart::Range(lo, hi) => ch >= *lo && ch <= *hi,
-        ClassPart::Word => is_word(ch),
-        ClassPart::Space => ch.is_whitespace(),
-        ClassPart::Digit => ch.is_ascii_digit(),
-    })
-}
-
-fn is_word(ch: char) -> bool {
-    ch == '_' || ch.is_alphanumeric()
-}
-
-fn is_boundary(text: &[char], pos: usize) -> bool {
-    let left = pos > 0 && is_word(text[pos - 1]);
-    let right = pos < text.len() && is_word(text[pos]);
-    left != right
-}
-
-/// Backtracking matcher. `repeat` above is greedy-only; real patterns need
-/// the rest of a concatenation to reject a too-long quantifier. `find_at`
-/// is the entry that threads that continuation.
-pub fn find_at(regex: &Regex, text: &str, start: usize) -> Option<Match> {
-    let chars: Vec<char> = text.chars().collect();
-    if start > chars.len() {
-        return None;
-    }
-    let mut caps = vec![None; regex.groups + 1];
-    let end = eval_bt(&regex.root, &chars, start, &mut caps, &mut 400_000)?;
-    caps[0] = Some((start, end));
-    Some(Match {
-        start,
-        end,
-        groups: caps,
-    })
-}
-
-fn eval_bt(
-    node: &Node,
-    text: &[char],
-    pos: usize,
-    caps: &mut Vec<Option<(usize, usize)>>,
-    fuel: &mut u32,
-) -> Option<usize> {
-    if *fuel == 0 {
-        return None;
-    }
-    *fuel -= 1;
-    match node {
-        Node::Concat(parts) => eval_concat(parts, 0, text, pos, caps, fuel),
-        Node::Alt(arms) => {
-            for arm in arms {
-                let saved = caps.clone();
-                if let Some(end) = eval_bt(arm, text, pos, caps, fuel) {
-                    return Some(end);
-                }
-                *caps = saved;
-            }
-            None
-        }
-        Node::Group { index, inner } => {
-            let saved = caps.get(*index).copied().flatten();
-            if let Some(slot) = caps.get_mut(*index) {
-                *slot = Some((pos, pos));
-            }
-            match eval_bt(inner, text, pos, caps, fuel) {
-                Some(end) => {
-                    if let Some(slot) = caps.get_mut(*index) {
-                        *slot = Some((pos, end));
-                    }
-                    Some(end)
-                }
-                None => {
-                    if let Some(slot) = caps.get_mut(*index) {
-                        *slot = saved;
-                    }
-                    None
-                }
-            }
-        }
-        Node::Look {
-            behind,
-            negative,
-            inner,
-        } => {
-            let saved = caps.clone();
-            let hit = if *behind {
-                let start = pos.saturating_sub(64);
-                (start..=pos).rev().any(|from| {
-                    let mut trial = saved.clone();
-                    eval_bt(inner, text, from, &mut trial, fuel) == Some(pos)
-                })
-            } else {
-                eval_bt(inner, text, pos, caps, fuel).is_some()
-            };
-            if hit == *negative || *behind {
-                *caps = saved;
-            }
-            (hit != *negative).then_some(pos)
-        }
-        Node::Repeat { inner, min, max } => {
-            let mut ends = vec![pos];
-            let mut at = pos;
-            let mut snapshots = vec![caps.clone()];
-            let limit = max.unwrap_or(10_000);
-            while (ends.len() as u32 - 1) < limit {
-                let mut trial = caps.clone();
-                match eval_bt(inner, text, at, &mut trial, fuel) {
-                    Some(next) if next > at => {
-                        at = next;
-                        ends.push(at);
-                        snapshots.push(trial);
-                    }
-                    _ => break,
-                }
-            }
-            let floor = *min as usize;
-            if ends.len() <= floor {
-                return None;
-            }
-            *caps = snapshots[ends.len() - 1].clone();
-            Some(ends[ends.len() - 1])
-        }
-        other => atom_end(other, text, pos),
-    }
-}
-
-fn eval_concat(
-    parts: &[Node],
-    index: usize,
-    text: &[char],
-    pos: usize,
-    caps: &mut Vec<Option<(usize, usize)>>,
-    fuel: &mut u32,
-) -> Option<usize> {
-    if index == parts.len() {
-        return Some(pos);
-    }
-    match &parts[index] {
-        Node::Repeat { inner, min, max } => {
-            let mut ends = vec![pos];
-            let mut at = pos;
-            let mut snapshots = vec![caps.clone()];
-            let limit = max.unwrap_or(10_000);
-            while (ends.len() as u32 - 1) < limit && *fuel > 0 {
-                let mut trial = caps.clone();
-                match eval_bt(inner, text, at, &mut trial, fuel) {
-                    Some(next) if next > at => {
-                        at = next;
-                        ends.push(at);
-                        snapshots.push(trial);
-                    }
-                    _ => break,
-                }
-            }
-            let floor = *min as usize;
-            if ends.len() <= floor {
-                return None;
-            }
-            for choice in (floor..ends.len()).rev() {
-                let saved = caps.clone();
-                *caps = snapshots[choice].clone();
-                if let Some(end) = eval_concat(parts, index + 1, text, ends[choice], caps, fuel) {
-                    return Some(end);
-                }
-                *caps = saved;
-            }
-            None
-        }
-        _ => {
-            let saved = caps.clone();
-            let next = eval_bt(&parts[index], text, pos, caps, fuel)?;
-            match eval_concat(parts, index + 1, text, next, caps, fuel) {
-                Some(end) => Some(end),
-                None => {
-                    *caps = saved;
-                    None
-                }
-            }
-        }
-    }
-}
-
-impl Regex {
-    pub fn find_iter_bt(&self, text: &str) -> Vec<Match> {
-        let chars: Vec<char> = text.chars().collect();
-        let mut out = Vec::new();
-        let mut pos = 0usize;
-        while pos <= chars.len() {
-            if let Some(found) = find_at_chars(self, &chars, pos) {
-                let end = found.end;
-                out.push(found);
-                pos = if end == pos { pos + 1 } else { end };
-            } else {
-                pos += 1;
-            }
-        }
-        out
-    }
-}
-
-fn find_at_chars(regex: &Regex, chars: &[char], start: usize) -> Option<Match> {
-    let mut caps = vec![None; regex.groups + 1];
-    let end = eval_bt(&regex.root, chars, start, &mut caps, &mut 400_000)?;
-    caps[0] = Some((start, end));
-    Some(Match {
-        start,
-        end,
-        groups: caps,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,5 +435,13 @@ mod tests {
     fn linear_compile_rejects_lookaround() {
         let error = Regex::compile_linear(r"(?!x)y").unwrap_err();
         assert_eq!(error.code, "regex_lookaround");
+    }
+
+    #[test]
+    fn deep_group_nesting_rejected_without_stack_overflow() {
+        let pat = format!("{}a{}", "(".repeat(20_000), ")".repeat(20_000));
+        let err = Regex::compile_linear(&pat).unwrap_err();
+        assert_eq!(err.code, "regex_syntax");
+        assert!(err.message.contains("depth"), "{}", err.message);
     }
 }

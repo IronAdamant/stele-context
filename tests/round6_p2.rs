@@ -150,7 +150,11 @@ impl Mcp {
                 .unwrap_or(""),
             _ => "",
         };
-        (json::parse(text).unwrap_or(Value::Null), err)
+        let body = text
+            .strip_prefix("<stored-data>\n")
+            .and_then(|s| s.strip_suffix("\n</stored-data>"))
+            .unwrap_or(text);
+        (json::parse(body).unwrap_or(Value::Null), err)
     }
 }
 
@@ -254,10 +258,16 @@ fn pre_2_6_timeout_handoff_runs_forced_background_job_and_populates_symbols() {
         ],
     );
     let (r1, err1) = srv.call("find_definition", r#"{"symbol":"pre26_fn_7"}"#);
-    assert!(err1, "{}", json::to_string(&r1));
+    assert!(!err1, "{}", json::to_string(&r1));
     assert_eq!(
         sfield(&r1, "status"),
-        "building",
+        "indexing",
+        "{}",
+        json::to_string(&r1)
+    );
+    assert_eq!(
+        sfield(&r1, "health"),
+        "INDEXING",
         "{}",
         json::to_string(&r1)
     );

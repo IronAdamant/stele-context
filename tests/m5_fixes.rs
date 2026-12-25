@@ -180,7 +180,11 @@ impl Server {
         );
         let start = line.find("\"text\":\"").expect("text") + 8;
         let end = line.rfind("\"}]").expect("end");
-        line[start..end].replace("\\\"", "\"").replace("\\\\", "\\")
+        let raw = line[start..end].replace("\\\"", "\"").replace("\\\\", "\\");
+        raw.strip_prefix("<stored-data>\\n")
+            .and_then(|s| s.strip_suffix("\\n</stored-data>"))
+            .unwrap_or(&raw)
+            .to_string()
     }
 }
 

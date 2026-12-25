@@ -67,6 +67,8 @@ pub(crate) struct Drift {
     pub added: Vec<String>,
     /// True when the store on disk predates Stele 2.6 (no `summary.json`).
     pub old_format: bool,
+    /// True when `snapshot.json` exists on disk but failed JSON validation/parsing.
+    pub corrupt: bool,
 }
 
 impl Drift {
@@ -79,7 +81,7 @@ impl Drift {
     }
 
     pub(crate) fn is_current(&self) -> bool {
-        !self.head_moved() && !self.old_format && self.files() == 0
+        !self.corrupt && !self.head_moved() && !self.old_format && self.files() == 0
     }
 
     /// "at commit 4885a5da; HEAD is now c52b0047" / "3 files changed on
@@ -203,6 +205,12 @@ impl Engine {
     /// module notes). An overlay re-checks its worktree on every call and
     /// an empty index is built by the first lookup, so both are current.
     pub(crate) fn drift(&self) -> Drift {
+        if self.store.corrupt_error().is_some() {
+            return Drift {
+                corrupt: true,
+                ..Drift::default()
+            };
+        }
         if self.overlay || self.store.state.documents.is_empty() {
             return Drift {
                 indexed_head: self.store.state.indexed_head.clone(),
@@ -232,6 +240,7 @@ impl Engine {
             old_format: !self.store.is_ephemeral()
                 && !self.store.state.documents.is_empty()
                 && !self.store.has_summary(),
+            corrupt: self.store.corrupt_error().is_some(),
         }
     }
 
@@ -239,6 +248,9 @@ impl Engine {
     /// top-level files) the index covers; else the changed files and the
     /// folders with new files (walked with the index's ignore rules).
     pub(crate) fn refresh_paths(&self, drift: &Drift) -> Vec<String> {
+        if drift.corrupt {
+            return super::progress::source_folders(&self.project_dir());
+        }
         if drift.head_moved() || drift.old_format {
             let roots = self.indexed_roots();
             if !roots.is_empty() {
@@ -269,6 +281,11 @@ impl Engine {
         drift: &Drift,
         budget: Option<Duration>,
     ) -> Result<Refreshed, String> {
+        if let Some(err) = self.store.corrupt_error() {
+            return Err(format!(
+                "corrupt store ({err}); refusing to auto-rebuild (run `stele-context warm --force` or `stele-context index --force`)"
+            ));
+        }
         let started = Instant::now();
         let paths = self.refresh_paths(drift);
         let mut indexed = 0usize;
@@ -574,7 +591,7 @@ fn count(result: &Value, key: &str) -> usize {
 /// --left-right --count`. Run only for an answer that could not be
 /// refreshed; None without git.
 pub(crate) fn commits_between(root: &Path, from: &str, to: &str) -> Option<(usize, usize)> {
-    let output = crate::root::git_readonly()
+    let output = crate::root::git_readonly_in(root)
         .arg("-C")
         .arg(root)
         .args(["rev-list", "--left-right", "--count"])

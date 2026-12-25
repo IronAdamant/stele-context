@@ -143,10 +143,13 @@ impl Drop for Server {
 #[test]
 fn every_mode_lists_real_argument_schemas() {
     let project = Project::new();
+    // v2.9 adds shared standalone params (project_root, allow_home_root, verbose,
+    // wait_ms) and Rust precision filters (include_tests, cfg_gate, kind_filter),
+    // staying well below 1.5.2's 26.3 / 33.3 / 37.7 KB.
     for (mode, count, max_bytes) in [
-        ("lite", 26, 10_500),
-        ("standard", 44, 14_800),
-        ("full", 62, 19_800),
+        ("lite", 26, 14_000),
+        ("standard", 44, 20_500),
+        ("full", 62, 27_000),
     ] {
         let mut server = Server::start(&project, mode);
         let listed = server.request("tools/list", "{}");

@@ -67,6 +67,13 @@ pub struct Symbol {
     pub chunk_id: String,
     pub path: String,
     pub chunk_index: usize,
+    /// Optional Rust-native item discriminator (`fn`, `struct`, `enum`, `trait`,
+    /// `type`, `const`, `static`, `trait_impl`, `inherent_impl`, `field`, etc.).
+    pub item_kind: Option<String>,
+    /// True when the symbol lives under `#[cfg(test)]` / `#[test]`.
+    pub cfg_test: bool,
+    /// Active platform/feature `#[cfg(...)]` gates (e.g. `windows`, `not(windows)`).
+    pub cfg_gates: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -263,6 +270,8 @@ pub struct Store {
     /// (2.8 #153): held in memory only. `save` writes nothing and no lock or
     /// directory is created on disk.
     ephemeral: bool,
+    /// Set when `snapshot.json` exists on disk but failed JSON validation/parsing.
+    corrupt: Option<String>,
 }
 
 impl Store {
@@ -275,6 +284,33 @@ impl Store {
     /// True when this store is purely in-memory and must not touch disk.
     pub fn is_ephemeral(&self) -> bool {
         self.ephemeral
+    }
+
+    /// Error description if `snapshot.json` on disk was corrupt or truncated.
+    pub fn corrupt_error(&self) -> Option<&str> {
+        self.corrupt.as_deref()
+    }
+
+    /// Explicitly clear the corrupt-store latch before a forced rebuild (`--force` / `clear`).
+    pub fn clear_corrupt(&mut self) {
+        self.corrupt = None;
+    }
+
+    /// Validates that `snapshot.json` (when present) parses cleanly as a JSON object
+    /// containing a `documents` array so truncated or corrupt snapshots are never
+    /// misreported as `READY` or `READY_EMPTY`.
+    pub fn validate_snapshot_file(snapshot: &Path) -> Result<(), String> {
+        if !snapshot.is_file() {
+            return Ok(());
+        }
+        let text = fs::read_to_string(snapshot)
+            .map_err(|err| format!("unreadable snapshot.json: {err}"))?;
+        let value =
+            json::parse(&text).map_err(|err| format!("snapshot.json did not parse: {err:?}"))?;
+        match field_of(&value, "documents") {
+            Some(Value::Array(_)) => Ok(()),
+            _ => Err("snapshot.json is missing a valid documents array".to_string()),
+        }
     }
 
     /// True when `summary.json` (written since Stele 2.6) is on disk.
@@ -307,14 +343,29 @@ impl Store {
             .map_err(|err| format!("open lock: {err}"))?;
         lock.lock().map_err(|err| format!("lock store: {err}"))?;
         let stamp = snapshot_stamp(&dir);
-        let (state, seen) = match fs::read_to_string(dir.join("snapshot.json")) {
-            Ok(text) => std::thread::scope(|scope| {
-                let side = std::thread::Builder::new().spawn_scoped(scope, || beside(&text));
-                let state = parse_snapshot(&text).unwrap_or_default();
-                let seen = side.ok().and_then(|side| side.join().ok().flatten());
-                (state, seen)
-            }),
-            Err(_) => (State::default(), None),
+        let snapshot_path = dir.join("snapshot.json");
+        let (state, seen, corrupt) = if snapshot_path.is_file() {
+            match fs::read_to_string(&snapshot_path) {
+                Ok(text) => std::thread::scope(|scope| {
+                    let side = std::thread::Builder::new().spawn_scoped(scope, || beside(&text));
+                    let (state, corrupt) = match parse_snapshot(&text) {
+                        Some(st) => (st, None),
+                        None => (
+                            State::default(),
+                            Some("snapshot.json is corrupt or truncated".to_string()),
+                        ),
+                    };
+                    let seen = side.ok().and_then(|side| side.join().ok().flatten());
+                    (state, seen, corrupt)
+                }),
+                Err(err) => (
+                    State::default(),
+                    None,
+                    Some(format!("snapshot.json unreadable: {err}")),
+                ),
+            }
+        } else {
+            (State::default(), None, None)
         };
         Ok((
             Store {
@@ -325,6 +376,7 @@ impl Store {
                 stamp,
                 generation: 0,
                 ephemeral: false,
+                corrupt,
             },
             seen,
         ))
@@ -341,6 +393,7 @@ impl Store {
             stamp: None,
             generation: 0,
             ephemeral: true,
+            corrupt: None,
         })
     }
 
@@ -354,6 +407,7 @@ impl Store {
             stamp: None,
             generation: 0,
             ephemeral: true,
+            corrupt: None,
         }
     }
 
@@ -404,8 +458,19 @@ impl Store {
             .map_err(|err| format!("open lock: {err}"))?;
         lock.lock().map_err(|err| format!("lock store: {err}"))?;
         let stamp = snapshot_stamp(&dir);
-        let state = load_documents_only(&dir.join("snapshot.json"))
-            .unwrap_or_else(|| load_snapshot(&dir.join("snapshot.json")).unwrap_or_default());
+        let snapshot_path = dir.join("snapshot.json");
+        let (state, corrupt) = if snapshot_path.is_file() {
+            match Self::validate_snapshot_file(&snapshot_path) {
+                Ok(()) => (
+                    load_documents_only(&snapshot_path)
+                        .unwrap_or_else(|| load_snapshot(&snapshot_path).unwrap_or_default()),
+                    None,
+                ),
+                Err(err) => (State::default(), Some(err)),
+            }
+        } else {
+            (State::default(), None)
+        };
         Ok(Store {
             dir,
             state,
@@ -414,6 +479,7 @@ impl Store {
             stamp,
             generation: 0,
             ephemeral: false,
+            corrupt,
         })
     }
 
@@ -423,7 +489,22 @@ impl Store {
         }
         self.generation += 1;
         self.stamp = snapshot_stamp(&self.dir);
-        self.state = load_snapshot(&self.dir.join("snapshot.json")).unwrap_or_default();
+        let snapshot_path = self.dir.join("snapshot.json");
+        if snapshot_path.is_file() {
+            match load_snapshot(&snapshot_path) {
+                Some(state) => {
+                    self.state = state;
+                    self.corrupt = None;
+                }
+                None => {
+                    self.state = State::default();
+                    self.corrupt = Some("snapshot.json is corrupt or truncated".to_string());
+                }
+            }
+        } else {
+            self.state = State::default();
+            self.corrupt = None;
+        }
         Ok(())
     }
 
@@ -460,6 +541,11 @@ impl Store {
     }
 
     pub fn save(&mut self, op: &str, detail: &Value) -> Result<(), String> {
+        if let Some(err) = &self.corrupt {
+            return Err(format!(
+                "refusing to overwrite corrupt store ({err}); run `stele-context warm --force` or `stele-context index --force` to rebuild"
+            ));
+        }
         self.state.seq = self.state.seq.saturating_add(1);
         if self.ephemeral {
             return Ok(());
@@ -478,6 +564,7 @@ impl Store {
             // from the source files, so this write is not fsynced.
         }
         fs::rename(&tmp, &final_path).map_err(|err| format!("rename snapshot: {err}"))?;
+        self.corrupt = None;
         self.stamp = snapshot_stamp(&self.dir);
         // 2.6: the counters `ready` reads instead of parsing the snapshot.
         let _ = fs::write(
@@ -984,7 +1071,7 @@ impl Chunk {
 
 impl Symbol {
     fn to_json(&self) -> Value {
-        Value::object(vec![
+        let mut pairs = vec![
             ("name", Value::string(&self.name)),
             ("kind", Value::string(&self.kind)),
             ("role", Value::string(&self.role)),
@@ -993,9 +1080,24 @@ impl Symbol {
             ("chunk_id", Value::string(&self.chunk_id)),
             ("path", Value::string(&self.path)),
             ("chunk_index", Value::Int(self.chunk_index as i64)),
-        ])
+        ];
+        if let Some(ik) = &self.item_kind {
+            pairs.push(("item_kind", Value::string(ik)));
+        }
+        if self.cfg_test {
+            pairs.push(("cfg_test", Value::Bool(true)));
+        }
+        if !self.cfg_gates.is_empty() {
+            pairs.push((
+                "cfg_gates",
+                Value::Array(self.cfg_gates.iter().cloned().map(Value::String).collect()),
+            ));
+        }
+        Value::object(pairs)
     }
     fn from_json(value: &mut Value) -> Symbol {
+        let cfg_test = matches!(field(value, "cfg_test"), Some(Value::Bool(true)));
+        let cfg_gates = strings(value, "cfg_gates");
         Symbol {
             name: take_string(value, "name"),
             kind: take_string(value, "kind"),
@@ -1005,6 +1107,9 @@ impl Symbol {
             chunk_id: take_string(value, "chunk_id"),
             path: take_string(value, "path"),
             chunk_index: int_field(value, "chunk_index") as usize,
+            item_kind: take_opt_string(value, "item_kind"),
+            cfg_test,
+            cfg_gates,
         }
     }
 }

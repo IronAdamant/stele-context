@@ -544,6 +544,9 @@ mod tests {
             chunk_id: chunk.to_string(),
             path: path.to_string(),
             chunk_index: 0,
+            item_kind: None,
+            cfg_test: false,
+            cfg_gates: Vec::new(),
         }
     }
 

@@ -91,7 +91,7 @@ claude mcp add stele-context -- stele-context serve-mcp
 }
 ```
 
-Other clients use the same command. `lite` (the default) exposes 26 tools; `standard` adds sessions, history and bulk embeddings (44); `full` adds the 1.x singleton names (62). Every mode lists each tool with a one-line description and its arguments (types, required ones, allowed values): `tools/list` is 10,387 bytes in lite, 14,677 bytes in standard and 19,278 bytes in full (1.5.2: 26.3, 33.3 and 37.7 KB). Results that can run long come back compact (a definition is its signature and a short preview, `index` reports counts); `full=true` on those tools returns everything, see [MIGRATION.md](MIGRATION.md#deliberate-differences).
+Other clients use the same command. `lite` (the default) exposes 26 tools; `standard` adds sessions, history and bulk embeddings (44); `full` adds the 1.x singleton names (62). Every mode lists each tool with a one-line description and its arguments (types, required ones, allowed values): `tools/list` is 13,506 bytes in lite, 19,575 bytes in standard and 25,957 bytes in full (1.5.2: 26.3, 33.3 and 37.7 KB). Results that can run long come back compact (`<= 3.5 KB` by default; `verbose=true` or `full=true` returns everything), see [MIGRATION.md](MIGRATION.md#deliberate-differences).
 
 ## Tool groups
 

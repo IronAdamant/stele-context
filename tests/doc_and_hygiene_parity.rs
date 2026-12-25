@@ -41,7 +41,6 @@ fn all_production_git_subprocesses_disable_optional_locks() {
     walk_rs(&src_dir, &mut files);
     assert!(!files.is_empty(), "expected Rust sources under src/");
 
-    let mut checked_sites = 0usize;
     let mut violations = Vec::new();
     for path in files {
         let rel = path
@@ -56,32 +55,35 @@ fn all_production_git_subprocesses_disable_optional_locks() {
             continue;
         };
         let code = production_code(&text);
-        let lines: Vec<&str> = code.lines().collect();
-        for (idx, line) in lines.iter().enumerate() {
+        for (idx, line) in code.lines().enumerate() {
             if line.contains("Command::new(\"git\")") {
-                checked_sites += 1;
-                let end = (idx + 8).min(lines.len());
-                let window = lines[idx..end].join("\n");
-                let has_flag = window.contains("--no-optional-locks");
-                let has_env = window.contains("GIT_OPTIONAL_LOCKS");
-                if !has_flag || !has_env {
-                    violations.push(format!(
-                        "{rel}:{}: Command::new(\"git\") missing --no-optional-locks and/or GIT_OPTIONAL_LOCKS=0",
-                        idx + 1
-                    ));
-                }
+                violations.push(format!(
+                    "{rel}:{}: raw Command::new(\"git\") bypasses trusted root::git_readonly()",
+                    idx + 1
+                ));
             }
         }
     }
     assert!(
-        checked_sites >= 1,
-        "expected at least root::git_readonly() Command::new(\"git\") site"
-    );
-    assert!(
         violations.is_empty(),
-        "Read-only git subprocesses must disable optional locks:\n{}",
+        "Production git subprocesses must use root::git_readonly() (never raw PATH \"git\"):\n{}",
         violations.join("\n")
     );
+
+    let root_src = fs::read_to_string(repo_root().join("src/root.rs")).expect("read src/root.rs");
+    let root_prod = production_code(&root_src);
+    for req in [
+        "--no-optional-locks",
+        "GIT_OPTIONAL_LOCKS",
+        "core.fsmonitor=false",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_CONFIG_GLOBAL",
+    ] {
+        assert!(
+            root_prod.contains(req),
+            "src/root.rs::git_readonly() missing {req}"
+        );
+    }
 }
 
 fn tool_names_from_json(raw: &str) -> Vec<String> {

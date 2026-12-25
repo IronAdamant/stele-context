@@ -35,6 +35,12 @@ pub struct RefOptions {
     /// `named_in`: `None` scans names that are not one plain word,
     /// `Some(true)` any name, `Some(false)` none (no section).
     pub named_in: Option<bool>,
+    /// `Some(false)` filters out `#[cfg(test)]` / `#[test]` items & callers.
+    pub include_tests: Option<bool>,
+    /// Keep only items & callers matching this `#[cfg(...)]` gate (`windows`, `not(windows)`, etc.).
+    pub cfg_gate: Option<String>,
+    /// Filter by kind / Rust item_kind (`definition`, `trait_impl`, `inherent_impl`, `fn`, `struct`, ...).
+    pub kind_filter: Option<String>,
 }
 
 fn is_field_use(kind: &str) -> bool {
@@ -148,6 +154,27 @@ impl Engine {
             refs.retain(|row| lines.insert(row_key(row)));
             own = self.split_own_body(name, &defs, &mut refs, &scopes);
         }
+        // Apply Rust-native precision filters (`include_tests`, `cfg_gate`, `kind_filter`).
+        let mut filtered_tests = 0usize;
+        if options.include_tests == Some(false) {
+            let before_defs = defs.len();
+            let before_refs = refs.len();
+            defs.retain(|row| !super::query::row_is_cfg_test(row));
+            refs.retain(|row| !super::query::row_is_cfg_test(row));
+            filtered_tests = (before_defs - defs.len()) + (before_refs - refs.len());
+        }
+        if let Some(gate) = options.cfg_gate.as_deref().filter(|g| !g.trim().is_empty()) {
+            defs.retain(|row| super::query::row_matches_cfg_gate(row, gate));
+            refs.retain(|row| super::query::row_matches_cfg_gate(row, gate));
+        }
+        if let Some(kf) = options
+            .kind_filter
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+        {
+            defs.retain(|row| super::query::row_matches_kind_filter(row, "definition", kf));
+            refs.retain(|row| super::query::row_matches_kind_filter(row, "reference", kf));
+        }
         // `total` counts references only: not the definitions, not the
         // lines inside the symbol's own body.
         let total = refs.len() as i64;
@@ -245,6 +272,9 @@ impl Engine {
                 "other_owner_definitions",
                 Value::Int(other_owner_defs as i64),
             ));
+        }
+        if filtered_tests > 0 {
+            out.push(("filtered_test_rows", Value::Int(filtered_tests as i64)));
         }
         if let Some(miss) = owner_miss {
             out.push(("error", Value::string(miss)));
@@ -478,10 +508,21 @@ impl Engine {
                     lines.push((one.line, chunk, one));
                 }
             }
+            // Compute/cache file-level `#[cfg(test)]` & platform `#[cfg(...)]` metadata
+            // for this Rust file so synthesized mention rows carry exact cfg tags.
+            let file_meta: Vec<crate::symbols::rust_precision::RustLineMeta> = {
+                let mut qc = self.query_cache.borrow_mut();
+                qc.ensure(self.store.generation(), &self.store.state);
+                qc.rust_meta_for(path, || {
+                    let (full_src, _) = file_text(&chunks);
+                    crate::symbols::rust_precision::analyze_file(&full_src).lines
+                })
+                .to_vec()
+            };
             for (line, chunk, one) in lines {
                 let key = (path.to_string(), line as i64);
                 if known.insert(key.clone()) {
-                    out.push(Value::object(vec![
+                    let mut row = vec![
                         ("symbol", Value::string(name)),
                         ("kind", Value::string(one.kind)),
                         ("chunk_id", Value::string(&chunk.id)),
@@ -489,10 +530,28 @@ impl Engine {
                         ("line_number", Value::Int(line as i64)),
                         (
                             "content_preview",
-                            Value::string(chunk.content.chars().take(200).collect::<String>()),
+                            Value::string(crate::mcp::redact::redact_preview(
+                                &chunk.content,
+                                200,
+                                "",
+                            )),
                         ),
                         ("dynamic", Value::Bool(false)),
-                    ]));
+                    ];
+                    if let Some(meta) = file_meta.get(line as usize) {
+                        if meta.cfg_test {
+                            row.push(("cfg_test", Value::Bool(true)));
+                        }
+                        if !meta.cfg_gates.is_empty() {
+                            row.push((
+                                "cfg_gates",
+                                Value::Array(
+                                    meta.cfg_gates.iter().cloned().map(Value::String).collect(),
+                                ),
+                            ));
+                        }
+                    }
+                    out.push(Value::object(row));
                 }
                 found.entry(key).or_default().push(one);
             }

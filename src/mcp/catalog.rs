@@ -181,6 +181,20 @@ pub(crate) fn entry(tool: &str) -> crate::json::Value {
             required.push(Value::string(*name));
         }
     }
+    // Advertise shared standalone conventions in inputSchema without duplicating
+    // them across all 62 rows in `signature.rs`.
+    for (extra_name, extra_kind) in [
+        ("project_root", "string"),
+        ("allow_home_root", "boolean"),
+        ("verbose", "boolean"),
+    ] {
+        if !properties.iter().any(|(k, _)| k == extra_name) {
+            properties.push((extra_name.to_string(), schema_of(extra_kind)));
+        }
+    }
+    if super::LOOKUPS.contains(&tool) && !properties.iter().any(|(k, _)| k == "wait_ms") {
+        properties.push(("wait_ms".to_string(), schema_of("integer")));
+    }
     let mut schema = vec![
         ("type".to_string(), Value::string("object")),
         ("properties".to_string(), Value::Object(properties)),

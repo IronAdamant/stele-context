@@ -348,7 +348,8 @@ fn checked(items: &[String], allow_all: bool, short: bool) -> Result<Vec<String>
             || (allow_all && item == "all");
         if !known {
             let kind = if item.contains('_') { "tool" } else { "group" };
-            let mut line = format!("unknown {kind} \"{item}\"");
+            let safe_item = super::fence::sanitize_warning_token(item, 40);
+            let mut line = format!("unknown {kind} \"{safe_item}\"");
             if short {
                 line.push_str(&format!(" for {TOOL}; groups: {}", group_names()));
             } else {
@@ -427,8 +428,9 @@ fn agent_tools_lines(text: &str, file_label: &str) -> (Vec<(String, String)>, Ve
                 if key == "tools" || key == "disable" {
                     lines.push((key, list.to_string()));
                 } else {
+                    let safe_key = super::fence::sanitize_warning_token(&key, 40);
                     warnings.push(format!(
-                        "{file_label} agent-tools: unknown key \"{key}\" for {TOOL}; use \"{TOOL}: tools <list>\" or \"{TOOL}: disable <list>\""
+                        "{file_label} agent-tools: unknown key \"{safe_key}\" for {TOOL}; use \"{TOOL}: tools <list>\" or \"{TOOL}: disable <list>\""
                     ));
                 }
             }
@@ -497,9 +499,9 @@ fn file_lists_for(text: &str, file_label: &str) -> FileLists {
                 } else {
                     format!("{err} for {TOOL}")
                 };
+                let safe_list = super::fence::sanitize_warning_token(list.trim(), 64);
                 warnings.push(format!(
-                    "{file_label} agent-tools: {err}; line \"{TOOL}: {key} {}\" ignored",
-                    list.trim()
+                    "{file_label} agent-tools: {err}; line \"{TOOL}: {key} {safe_list}\" ignored"
                 ));
             }
         }
@@ -634,7 +636,7 @@ impl Surface {
     pub(crate) fn instructions(&self, catalogue: &[&str]) -> String {
         let mut lines = self.warnings.clone();
         lines.push(self.selection.summary(catalogue));
-        lines.join("\n")
+        super::fence::defang_all(&lines.join("\n"))
     }
 }
 
@@ -687,7 +689,10 @@ pub(crate) fn doctor_fields(catalogue: &[&str]) -> Vec<(String, String)> {
         out.push(("tool_groups".to_string(), selection.summary(catalogue)));
     }
     if !warnings.is_empty() {
-        out.push(("tool_groups_warning".to_string(), warnings.join(" | ")));
+        out.push((
+            "tool_groups_warning".to_string(),
+            super::fence::defang_all(&warnings.join(" | ")),
+        ));
     }
     out
 }

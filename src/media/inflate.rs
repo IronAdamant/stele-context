@@ -1,5 +1,9 @@
 //! zlib/deflate (RFC 1950/1951) for PDF FlateDecode. No external crate.
 
+/// Hard ceiling on decompressed bytes from a single stream (16 MiB) to stop
+/// zlib/PDF decompression bombs from exhausting memory.
+pub const MAX_INFLATE_BYTES: usize = 16 * 1024 * 1024;
+
 pub fn zlib_decode(data: &[u8]) -> Option<Vec<u8>> {
     if data.len() < 6 {
         return None;
@@ -69,8 +73,11 @@ impl Huff {
     fn decode(&self, bits: &mut Bits) -> Option<u32> {
         let mut node = 0i32;
         for _ in 0..16 {
+            if node < 0 {
+                return None;
+            }
             let bit = bits.take(1)?;
-            let slot = (node as usize) * 2 + bit as usize;
+            let slot = (node as usize).checked_mul(2)?.checked_add(bit as usize)?;
             let next = *self.tree.get(slot)?;
             if next < 0 {
                 return Some((-next - 1) as u32);
@@ -84,7 +91,7 @@ impl Huff {
 fn from_lengths(lengths: &[u8]) -> Huff {
     let mut bl_count = [0u32; 16];
     for &len in lengths {
-        if len > 0 {
+        if len > 0 && (len as usize) < bl_count.len() {
             bl_count[len as usize] += 1;
         }
     }
@@ -97,7 +104,7 @@ fn from_lengths(lengths: &[u8]) -> Huff {
     // Tree nodes: even index left (bit 0), odd right (bit 1). Negative = symbol+1.
     let mut tree = vec![0i32; 2];
     for (symbol, &len) in lengths.iter().enumerate() {
-        if len == 0 {
+        if len == 0 || (len as usize) >= next_code.len() {
             continue;
         }
         let assigned = next_code[len as usize];
@@ -163,24 +170,32 @@ fn dynamic(bits: &mut Bits) -> Option<(Huff, Huff)> {
         let symbol = cl.decode(bits)? as usize;
         match symbol {
             0..=15 => {
-                lengths[index] = symbol as u8;
+                *lengths.get_mut(index)? = symbol as u8;
                 index += 1;
             }
             16 => {
                 let extra = bits.take(2)? as usize + 3;
                 let prev = *lengths.get(index.checked_sub(1)?)?;
                 for _ in 0..extra {
-                    lengths[index] = prev;
+                    *lengths.get_mut(index)? = prev;
                     index += 1;
                 }
             }
             17 => {
                 let extra = bits.take(3)? as usize + 3;
-                index += extra;
+                let next = index.checked_add(extra)?;
+                if next > lengths.len() {
+                    return None;
+                }
+                index = next;
             }
             18 => {
                 let extra = bits.take(7)? as usize + 11;
-                index += extra;
+                let next = index.checked_add(extra)?;
+                if next > lengths.len() {
+                    return None;
+                }
+                index = next;
             }
             _ => return None,
         }
@@ -200,8 +215,11 @@ fn stored(bits: &mut Bits, out: &mut Vec<u8>) -> Option<()> {
     }
     let start = bits.pos / 8;
     let end = start.checked_add(len)?;
+    if out.len().checked_add(len)? > MAX_INFLATE_BYTES {
+        return None;
+    }
     out.extend_from_slice(bits.data.get(start..end)?);
-    bits.pos = end * 8;
+    bits.pos = end.checked_mul(8)?;
     Some(())
 }
 
@@ -224,15 +242,26 @@ fn huffman_block(bits: &mut Bits, lit: &Huff, dist: &Huff, out: &mut Vec<u8>) ->
     loop {
         let symbol = lit.decode(bits)?;
         match symbol {
-            0..=255 => out.push(symbol as u8),
+            0..=255 => {
+                if out.len() >= MAX_INFLATE_BYTES {
+                    return None;
+                }
+                out.push(symbol as u8);
+            }
             256 => return Some(()),
             257..=285 => {
                 let index = (symbol - 257) as usize;
-                let length = LEN_BASE[index] + bits.take(LEN_EXTRA[index])? as usize;
+                let len_base = *LEN_BASE.get(index)?;
+                let len_extra = *LEN_EXTRA.get(index)?;
+                let length = len_base.checked_add(bits.take(len_extra)? as usize)?;
                 let distance_symbol = dist.decode(bits)? as usize;
-                let distance =
-                    DIST_BASE[distance_symbol] + bits.take(DIST_EXTRA[distance_symbol])? as usize;
+                let dist_base = *DIST_BASE.get(distance_symbol)?;
+                let dist_extra = *DIST_EXTRA.get(distance_symbol)?;
+                let distance = dist_base.checked_add(bits.take(dist_extra)? as usize)?;
                 if distance == 0 || distance > out.len() {
+                    return None;
+                }
+                if out.len().checked_add(length)? > MAX_INFLATE_BYTES {
                     return None;
                 }
                 for _ in 0..length {
@@ -254,6 +283,70 @@ mod tests {
         let data = hex_bytes("789cf348cdc9c9570870715328484c4f050022ff04ac");
         let text = zlib_decode(&data).unwrap();
         assert_eq!(text, b"Hello PDF page");
+    }
+
+    #[test]
+    fn invalid_dist_symbol_and_bomb_return_none_without_panic() {
+        // Fixed Huffman: literal 'a', len sym 257 (3), invalid dist sym 30.
+        let mut bits = Vec::new();
+        let mut pos = 0usize;
+        let mut push_lsb = |val: u32, n: u32| {
+            for i in 0..n {
+                if pos.is_multiple_of(8) {
+                    bits.push(0);
+                }
+                if (val >> i) & 1 != 0 {
+                    *bits.last_mut().unwrap() |= 1 << (pos % 8);
+                }
+                pos += 1;
+            }
+        };
+        let push_msb = |bits: &mut Vec<u8>, pos: &mut usize, val: u32, n: u32| {
+            for i in (0..n).rev() {
+                if (*pos).is_multiple_of(8) {
+                    bits.push(0);
+                }
+                if (val >> i) & 1 != 0 {
+                    *bits.last_mut().unwrap() |= 1 << (*pos % 8);
+                }
+                *pos += 1;
+            }
+        };
+        push_lsb(1, 1);
+        push_lsb(1, 2);
+        push_msb(&mut bits, &mut pos, 0x30 + b'a' as u32, 8);
+        push_msb(&mut bits, &mut pos, 1, 7);
+        push_msb(&mut bits, &mut pos, 30, 5);
+        assert!(inflate(&bits).is_none());
+
+        // Decompression bomb > MAX_INFLATE_BYTES returns None.
+        let mut bomb = Vec::new();
+        let mut bpos = 0usize;
+        let push_b = |buf: &mut Vec<u8>, p: &mut usize, val: u32, n: u32, msb: bool| {
+            for k in 0..n {
+                let bit = if msb {
+                    (val >> (n - 1 - k)) & 1
+                } else {
+                    (val >> k) & 1
+                };
+                if (*p).is_multiple_of(8) {
+                    buf.push(0);
+                }
+                if bit != 0 {
+                    *buf.last_mut().unwrap() |= 1 << (*p % 8);
+                }
+                *p += 1;
+            }
+        };
+        push_b(&mut bomb, &mut bpos, 1, 1, false);
+        push_b(&mut bomb, &mut bpos, 1, 2, false);
+        push_b(&mut bomb, &mut bpos, 0x30 + b'A' as u32, 8, true);
+        for _ in 0..(MAX_INFLATE_BYTES / 258 + 8) {
+            push_b(&mut bomb, &mut bpos, 0xC5, 8, true);
+            push_b(&mut bomb, &mut bpos, 0, 5, true);
+        }
+        push_b(&mut bomb, &mut bpos, 0, 7, true);
+        assert!(inflate(&bomb).is_none());
     }
 
     fn hex_bytes(text: &str) -> Vec<u8> {

@@ -31,7 +31,7 @@ pub struct Ready {
 }
 
 impl Ready {
-    fn plain(state: &str, summary: String, fix: Option<String>) -> Ready {
+    pub(crate) fn plain(state: &str, summary: String, fix: Option<String>) -> Ready {
         Ready {
             state: state.to_string(),
             summary,
@@ -42,7 +42,20 @@ impl Ready {
     }
 
     pub fn ready(&self) -> bool {
-        self.state == "ready"
+        self.health().is_ready()
+    }
+
+    /// Unambiguous 5-state operational health (`UNINDEXED | INDEXING |
+    /// READY_EMPTY | READY | ERROR`, Field Review Bug 4).
+    pub fn health(&self) -> crate::velum::health::HealthState {
+        use crate::velum::health::HealthState;
+        match self.state.as_str() {
+            "missing" => HealthState::Unindexed,
+            "building" => HealthState::Indexing,
+            "empty" => HealthState::ReadyEmpty,
+            "ready" => HealthState::Ready,
+            _ => HealthState::Error,
+        }
     }
 
     pub fn to_json(&self) -> Value {
@@ -67,6 +80,7 @@ impl Ready {
                     .map(Value::String)
                     .unwrap_or(Value::Null),
             ),
+            ("health", Value::string(self.health().as_str())),
         ])
     }
 }
@@ -132,7 +146,10 @@ pub(crate) fn ago(secs: f64) -> String {
 }
 
 pub(crate) fn short(commit: &str) -> &str {
-    &commit[..commit.len().min(8)]
+    match commit.char_indices().nth(8) {
+        Some((idx, _)) => &commit[..idx],
+        None => commit,
+    }
 }
 
 /// The state of the store under `storage` for the project at `project`.
@@ -160,6 +177,13 @@ pub fn of_storage_with(storage: &Path, project: &Path, hints: &Hints, opted_in: 
             "missing",
             summary.to_string(),
             Some(hints.index_call(&progress::source_folders(project))),
+        );
+    }
+    if let Err(err) = crate::store::Store::validate_snapshot_file(&snapshot) {
+        return Ready::plain(
+            "damaged",
+            clip(&format!("corrupt snapshot.json: {err}")),
+            Some("run `stele-context --warm` or `index` to rebuild".to_string()),
         );
     }
     let counts = match fs::read_to_string(store.join(crate::store::SUMMARY_FILE))
@@ -216,7 +240,7 @@ pub fn of_worktree(main: &Path, hints: &Hints) -> Ready {
         return of_storage(&main.join(".stele-context"), &root, hints);
     };
     let base = of_storage(&storage, &root, hints);
-    if !base.ready() {
+    if base.state != "ready" {
         return Ready {
             summary: clip(&format!("Main checkout's index: {}", base.summary)),
             ..base
@@ -248,6 +272,13 @@ pub fn of_engine(engine: &crate::engine::Engine, hints: &Hints) -> Ready {
     let now = progress::now_secs();
     if let Some(ready) = building(&engine.storage, hints, now) {
         return ready;
+    }
+    if let Some(err) = engine.corrupt_error() {
+        return Ready::plain(
+            "damaged",
+            clip(&format!("corrupt snapshot.json: {err}")),
+            Some(hints.index_call(&progress::source_folders(&engine.project_dir()))),
+        );
     }
     judge(
         &Counts::from_summary(&engine.summary()),
@@ -376,43 +407,8 @@ fn head_documents(snapshot: &Path) -> Option<i64> {
     }
 }
 
-/// `stele-context ready [--json]`.
-pub fn cli(storage_flag: Option<&Path>, as_json: bool) -> crate::contract::Response {
-    use crate::contract::Response;
-    let fail = |message: String| {
-        let mut response = Response::text(1, &message);
-        response.code = 1;
-        response
-    };
-    let cwd = match std::env::current_dir() {
-        Ok(cwd) => crate::root::resolved(&cwd),
-        Err(err) => return fail(format!("ready: current directory: {err}")),
-    };
-    let root = crate::root::detect_project_root(&cwd);
-    let config = crate::config::Config::load_at(root.as_deref());
-    let storage = match crate::root::resolve_storage_dir(storage_flag, &config, root.as_deref()) {
-        Ok(path) => path,
-        Err(message) => return fail(format!("ready: {message}")),
-    };
-    let hints = Hints::current(root.as_deref().unwrap_or(&cwd));
-    // 2.7: a linked git worktree without an index of its own is answered
-    // from the main checkout's index plus an overlay of the worktree.
-    let opted_in = crate::engine::Engine::is_opted_in(&cwd, storage_flag);
-    let ready = match crate::engine::overlay::auto_worktree(&cwd, storage_flag) {
-        Some((main, _)) => of_worktree(&main, &hints),
-        None => of_storage_with(&storage, &root.unwrap_or(cwd), &hints, opted_in),
-    };
-    if as_json {
-        Response::text(0, &json::to_string(&ready.to_json()))
-    } else {
-        let fix = ready
-            .fix
-            .as_deref()
-            .map(|fix| format!("\nfix: {fix}"))
-            .unwrap_or_default();
-        Response::text(0, &format!("{}: {}{fix}", ready.state, ready.summary))
-    }
-}
+/// `stele-context ready [--json] [--project-root PATH] [--allow-home-root]`.
+pub use crate::warm::ready_cli as cli_with;
 
 #[cfg(test)]
 mod tests {

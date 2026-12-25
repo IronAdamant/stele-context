@@ -60,8 +60,12 @@ fn reply(result: &Value) -> (Value, bool) {
         Some(Value::Array(items)) => string_field(&items[0], "text"),
         _ => String::new(),
     };
+    let body = text
+        .strip_prefix("<stored-data>\n")
+        .and_then(|s| s.strip_suffix("\n</stored-data>"))
+        .unwrap_or(&text);
     let error = matches!(field(result, "isError"), Some(Value::Bool(true)));
-    (json::parse(&text).unwrap_or(Value::Null), error)
+    (json::parse(body).unwrap_or(Value::Null), error)
 }
 
 fn run(engine: &mut Engine, jobs: &mut jobs::Jobs, name: &str, arguments: Value) -> (Value, bool) {
@@ -130,9 +134,11 @@ fn a_first_lookup_returns_building_after_its_wait_not_after_the_build() {
     );
     let took = started.elapsed();
     let state = string_field(&value, "status");
-    if state == "building" {
-        assert!(error);
+    if state == "indexing" {
+        assert!(!error, "cold-start indexing must never be an MCP error");
+        assert_eq!(string_field(&value, "health"), "INDEXING");
         assert!(string_field(&value, "job_id").starts_with("index-"));
+        assert!(!string_field(&value, "progress").is_empty());
         // The build itself is still running: the answer did not wait for it.
         assert!(jobs.running().is_some(), "answered after {took:?}");
     } else {
@@ -143,7 +149,7 @@ fn a_first_lookup_returns_building_after_its_wait_not_after_the_build() {
 }
 
 #[test]
-fn a_lookup_during_a_build_is_an_error_naming_the_job() {
+fn a_lookup_during_a_build_is_a_non_error_indexing_object_naming_the_job() {
     let project = Project::new("building", 400);
     let mut engine = project.engine();
     engine.release_store();
@@ -153,8 +159,9 @@ fn a_lookup_during_a_build_is_an_error_naming_the_job() {
         .unwrap();
     if let Some(answer) = busy_answer("find_definition", &mut jobs, Some(&engine)) {
         let (value, error) = reply(&answer);
-        assert!(error);
-        assert_eq!(string_field(&value, "status"), "building");
+        assert!(!error, "in-progress indexing must never return isError");
+        assert_eq!(string_field(&value, "status"), "indexing");
+        assert_eq!(string_field(&value, "health"), "INDEXING");
         assert_eq!(string_field(&value, "job_id"), id);
         assert!(string_field(&value, "next").starts_with(&format!("job_status job_id=\"{id}\"")));
     }
@@ -573,8 +580,9 @@ fn a_refresh_longer_than_the_wait_answers_building_with_the_facts() {
     fs_write(&project.root.join("src/c.rs"), "pub fn gamma() {}\n");
     commit(&project, 'c');
     let (value, error) = find(&mut engine, &mut jobs, "gamma");
-    assert!(error, "{}", json::to_string(&value));
-    assert_eq!(string_field(&value, "status"), "building");
+    assert!(!error, "{}", json::to_string(&value));
+    assert_eq!(string_field(&value, "status"), "indexing");
+    assert_eq!(string_field(&value, "health"), "INDEXING");
     let behind = field(&value, "index_behind")
         .cloned()
         .unwrap_or(Value::Null);

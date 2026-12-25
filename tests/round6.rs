@@ -157,7 +157,11 @@ impl McpServer {
                 .unwrap_or(""),
             _ => "",
         };
-        (json::parse(text).unwrap_or(Value::Null), is_error)
+        let body = text
+            .strip_prefix("<stored-data>\n")
+            .and_then(|s| s.strip_suffix("\n</stored-data>"))
+            .unwrap_or(text);
+        (json::parse(body).unwrap_or(Value::Null), is_error)
     }
 }
 
@@ -253,21 +257,28 @@ fn first_lookup_background_job_uses_shape4_message() {
     );
     let (reply, err) = srv.call("find_definition", r#"{"symbol":"alpha_bg"}"#);
     assert!(
-        err,
-        "expected Shape 4 building error, got: {}",
+        !err,
+        "cold-start indexing must never return MCP isError, got: {}",
         json::to_string(&reply)
     );
     assert_eq!(
         str_field(&reply, "status"),
-        "building",
+        "indexing",
         "{}",
         json::to_string(&reply)
     );
-    let msg = str_field(&reply, "error");
+    assert_eq!(
+        str_field(&reply, "health"),
+        "INDEXING",
+        "{}",
+        json::to_string(&reply)
+    );
+    let msg = str_field(&reply, "message");
     assert!(
         msg.starts_with("started: about ") && msg.contains("; ask again with find_definition"),
         "{msg}"
     );
+    assert!(!str_field(&reply, "progress").is_empty());
     let job_id = str_field(&reply, "job_id");
     let (done, done_err) = srv.call(
         "job_status",

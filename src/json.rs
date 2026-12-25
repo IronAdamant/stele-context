@@ -1,6 +1,6 @@
 //! JSON parser and writer. Object keys keep insertion order.
-#![allow(clippy::items_after_test_module)]
 
+pub use crate::json_py::py_repr;
 use std::fmt::Write as _;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -35,11 +35,15 @@ pub struct ParseError {
     pub offset: usize,
 }
 
+/// Maximum JSON nesting depth allowed during parsing (prevents stack overflow).
+pub const MAX_JSON_DEPTH: usize = 128;
+
 pub fn parse(input: &str) -> Result<Value, ParseError> {
     let mut parser = Parser {
         text: input,
         bytes: input.as_bytes(),
         index: 0,
+        depth: 0,
     };
     parser.skip();
     let value = parser.value()?;
@@ -99,6 +103,7 @@ struct Parser<'a> {
     text: &'a str,
     bytes: &'a [u8],
     index: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -143,6 +148,16 @@ impl<'a> Parser<'a> {
     }
 
     fn array(&mut self) -> Result<Value, ParseError> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(self.error("maximum JSON nesting depth exceeded"));
+        }
+        self.depth += 1;
+        let result = self.array_body();
+        self.depth -= 1;
+        result
+    }
+
+    fn array_body(&mut self) -> Result<Value, ParseError> {
         self.index += 1;
         let mut items = Vec::new();
         self.skip();
@@ -169,6 +184,16 @@ impl<'a> Parser<'a> {
     }
 
     fn object(&mut self) -> Result<Value, ParseError> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(self.error("maximum JSON nesting depth exceeded"));
+        }
+        self.depth += 1;
+        let result = self.object_body();
+        self.depth -= 1;
+        result
+    }
+
+    fn object_body(&mut self) -> Result<Value, ParseError> {
         self.index += 1;
         let mut pairs = Vec::new();
         self.skip();
@@ -259,16 +284,34 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn unicode_escape(&mut self) -> Result<char, ParseError> {
+    fn read_hex4(&mut self) -> Result<u16, ParseError> {
         if self.index + 4 > self.bytes.len() {
             return Err(self.error("truncated unicode escape"));
         }
         let hex = std::str::from_utf8(&self.bytes[self.index..self.index + 4])
             .map_err(|_| self.error("invalid unicode escape"))?;
         self.index += 4;
-        let code =
-            u32::from_str_radix(hex, 16).map_err(|_| self.error("invalid unicode escape"))?;
-        char::from_u32(code).ok_or_else(|| self.error("invalid unicode scalar"))
+        u16::from_str_radix(hex, 16).map_err(|_| self.error("invalid unicode escape"))
+    }
+
+    fn unicode_escape(&mut self) -> Result<char, ParseError> {
+        let code = self.read_hex4()?;
+        if (0xD800..=0xDBFF).contains(&code) {
+            if self.bytes.get(self.index..self.index + 2) != Some(b"\\u") {
+                return Err(self.error("lone high surrogate"));
+            }
+            self.index += 2;
+            let low = self.read_hex4()?;
+            if !(0xDC00..=0xDFFF).contains(&low) {
+                return Err(self.error("invalid low surrogate"));
+            }
+            let combined = 0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+            return char::from_u32(combined).ok_or_else(|| self.error("invalid unicode scalar"));
+        }
+        if (0xDC00..=0xDFFF).contains(&code) {
+            return Err(self.error("lone low surrogate"));
+        }
+        char::from_u32(code as u32).ok_or_else(|| self.error("invalid unicode scalar"))
     }
 
     fn number(&mut self) -> Result<Value, ParseError> {
@@ -429,86 +472,14 @@ mod tests {
         assert!(parse(r#""\u00""#).is_err());
         assert!(parse(r#""\u00é0""#).is_err());
     }
-}
-
-/// Python `repr()` of a value parsed from JSON: `{'k': 'v'}`, `True`,
-/// `None`, floats the way `float.__repr__` writes them. Used where 1.5.2
-/// formats an argument into an error string.
-pub fn py_repr(value: &Value) -> String {
-    match value {
-        Value::Null => "None".to_string(),
-        Value::Bool(true) => "True".to_string(),
-        Value::Bool(false) => "False".to_string(),
-        Value::Int(number) => number.to_string(),
-        Value::Float(number) => py_float_repr(*number),
-        Value::String(text) => py_str_repr(text),
-        Value::Array(rows) => {
-            let parts: Vec<String> = rows.iter().map(py_repr).collect();
-            format!("[{}]", parts.join(", "))
-        }
-        Value::Object(pairs) => {
-            let parts: Vec<String> = pairs
-                .iter()
-                .map(|(key, item)| format!("{}: {}", py_str_repr(key), py_repr(item)))
-                .collect();
-            format!("{{{}}}", parts.join(", "))
-        }
+    #[test]
+    fn surrogate_pairs_decode_and_lone_surrogates_fail() {
+        assert_eq!(
+            parse(r#""\uD83E\uDD80.rs""#).unwrap(),
+            Value::String("🦀.rs".to_string())
+        );
+        assert!(parse(r#""\uD83E""#).is_err());
+        assert!(parse(r#""\uDD80""#).is_err());
+        assert!(parse(r#""\uD83E\u0041""#).is_err());
     }
-}
-
-fn py_float_repr(number: f64) -> String {
-    if number.is_nan() {
-        return "nan".to_string();
-    }
-    if number.is_infinite() {
-        return if number > 0.0 { "inf" } else { "-inf" }.to_string();
-    }
-    let abs = number.abs();
-    if abs != 0.0 && !(1e-4..1e16).contains(&abs) {
-        // Shortest round-trip digits in Python's exponent form: 1e-05, 1.5e+16.
-        let text = format!("{number:e}");
-        let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
-        let exponent: i32 = exponent.parse().unwrap_or(0);
-        let sign = if exponent < 0 { '-' } else { '+' };
-        return format!("{mantissa}e{sign}{:02}", exponent.abs());
-    }
-    let text = format!("{number}");
-    if text.contains('.') {
-        text
-    } else {
-        format!("{text}.0")
-    }
-}
-
-/// `str.__repr__`: single quotes unless the text has a single quote and no
-/// double quote; backslash escapes for control characters.
-fn py_str_repr(text: &str) -> String {
-    let quote = if text.contains('\'') && !text.contains('"') {
-        '"'
-    } else {
-        '\''
-    };
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push(quote);
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
-            }
-            c if (0x80..0xa0).contains(&(c as u32)) => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
 }

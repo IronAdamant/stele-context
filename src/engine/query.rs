@@ -7,6 +7,17 @@ use crate::search::{self, VectorDoc};
 use crate::store::{Annotation, Dynamic, Session};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+/// Optional Rust-native filters for `find_definition_with`.
+#[derive(Clone, Debug, Default)]
+pub struct DefOptions {
+    /// `Some(false)` excludes `#[cfg(test)]` / `#[test]` definitions.
+    pub include_tests: Option<bool>,
+    /// Keep only definitions matching this `#[cfg(...)]` gate (e.g. `windows`, `not(windows)`).
+    pub cfg_gate: Option<String>,
+    /// Filter by item kind (`fn`, `struct`, `enum`, `trait`, `type`, `const`, `static`, `definition`).
+    pub kind_filter: Option<String>,
+}
+
 /// Defining chunks `search` puts above the ranked rows (2.4).
 const DEFINITION_ROWS: usize = 3;
 
@@ -199,13 +210,7 @@ impl Engine {
                 })
                 .unwrap_or_default();
             let piece = if compact {
-                let preview = if content.chars().count() > 400 {
-                    let mut text: String = content.chars().take(400).collect();
-                    text.push('\u{2026}');
-                    text
-                } else {
-                    content.clone()
-                };
+                let preview = crate::mcp::redact::redact_preview(&content, 400, "\u{2026}");
                 let piece = crate::chunk::estimate_tokens(&preview) as i64 + 32;
                 pairs.push(("content_preview".to_string(), Value::string(preview)));
                 pairs.push((
@@ -537,25 +542,36 @@ impl Engine {
             if hits.is_empty() {
                 continue;
             }
-            let matches: Vec<Value> = hits
+            let safe = crate::mcp::redact::redact_secrets(&chunk.content);
+            let (shown_text, shown_hits) = if safe == chunk.content {
+                (chunk.content.as_str(), hits)
+            } else {
+                let re_hits = if regex {
+                    search::text_matches(pattern, &safe)?
+                } else {
+                    literal_hits(pattern, &safe)
+                };
+                if re_hits.is_empty() {
+                    continue;
+                }
+                (safe.as_str(), re_hits)
+            };
+            let matches: Vec<Value> = shown_hits
                 .iter()
                 .take(10)
                 .map(|(start, end)| {
                     Value::object(vec![
                         ("start", Value::Int(*start as i64)),
                         ("end", Value::Int(*end as i64)),
-                        (
-                            "text",
-                            Value::string(slice_chars(&chunk.content, *start, *end)),
-                        ),
+                        ("text", Value::string(slice_chars(shown_text, *start, *end))),
                     ])
                 })
                 .collect();
-            let preview: String = chunk.content.chars().take(200).collect();
+            let preview: String = shown_text.chars().take(200).collect();
             rows.push(Value::object(vec![
                 ("chunk_id", Value::string(&chunk.id)),
                 ("document_path", Value::string(&chunk.path)),
-                ("match_count", Value::Int(hits.len() as i64)),
+                ("match_count", Value::Int(shown_hits.len() as i64)),
                 ("matches", Value::Array(matches)),
                 ("content_preview", Value::string(preview)),
                 ("token_count", Value::Int(chunk.tokens as i64)),
@@ -702,7 +718,7 @@ impl Engine {
                 .chunks
                 .iter()
                 .find(|chunk| chunk.id == chunk_id)
-                .map(|chunk| chunk.content.clone())
+                .map(|chunk| crate::mcp::redact::redact_secrets(&chunk.content))
                 .unwrap_or_default();
             let lines: Vec<&str> = content.split('\n').collect();
             let base_line = base_lines.get(&chunk_id).copied().unwrap_or(1);
@@ -714,8 +730,13 @@ impl Engine {
                 total += 1;
                 let start = crate::store::int_field(&hit, "start").max(0) as usize;
                 let line_idx = content.chars().take(start).filter(|ch| *ch == '\n').count();
-                let first = (line_idx as i64 - context_lines).max(0);
-                let end = (line_idx as i64 + 1 + context_lines).min(lines.len() as i64);
+                let ctx = context_lines.max(0);
+                let first = (line_idx as i64).saturating_sub(ctx).max(0);
+                let end = (line_idx as i64)
+                    .saturating_add(1)
+                    .saturating_add(ctx)
+                    .min(lines.len() as i64)
+                    .max(0);
                 let excerpt = if first < end {
                     lines[first as usize..end as usize].join("\n")
                 } else {
@@ -1037,7 +1058,7 @@ impl Engine {
                     else {
                         continue;
                     };
-                    let content: String = chunk.content.chars().take(300).collect();
+                    let content = crate::mcp::redact::redact_preview(&chunk.content, 300, "");
                     let mut row_fields = vec![
                         ("chunk_id".to_string(), Value::string(&id)),
                         ("document_path".to_string(), Value::string(path)),
@@ -1074,7 +1095,7 @@ impl Engine {
                             continue;
                         }
                         let excerpt = crate::store::string_field(&hit, "excerpt");
-                        let content: String = excerpt.chars().take(300).collect();
+                        let content = crate::mcp::redact::redact_preview(&excerpt, 300, "");
                         results.push(Value::object(vec![
                             ("chunk_id", Value::string(&chunk.id)),
                             ("document_path", Value::string(&file)),
@@ -1213,7 +1234,7 @@ impl Engine {
     /// 1.5.2 `_git_working_tree_is_dirty`: `git status --porcelain` in the
     /// project root printed something.
     fn git_dirty(&self) -> bool {
-        crate::root::git_readonly()
+        crate::root::git_readonly_in(&self.cwd)
             .args(["status", "--porcelain"])
             .current_dir(&self.cwd)
             .output()
@@ -1262,23 +1283,19 @@ impl Engine {
     /// The 0-based line of chunk `id` that holds 1-based file line `line`,
     /// when the chunk maps onto its file.
     pub(crate) fn chunk_line(&self, id: &str, line: u32) -> Option<usize> {
-        let chunk = self
-            .store
-            .state
-            .chunks
-            .iter()
-            .find(|chunk| chunk.id == id)?;
+        let mut qc = self.query_cache.borrow_mut();
+        qc.ensure(self.store.generation(), &self.store.state);
+        let idx = qc.chunk_index(id)?;
+        let chunk = &self.store.state.chunks[idx];
         crate::chunk::lines::relative(&chunk.line_map, line)
     }
 
     /// The text of file line `line` as chunk `id` holds it.
     pub(crate) fn chunk_text_line(&self, id: &str, line: u32) -> Option<String> {
-        let chunk = self
-            .store
-            .state
-            .chunks
-            .iter()
-            .find(|chunk| chunk.id == id)?;
+        let mut qc = self.query_cache.borrow_mut();
+        qc.ensure(self.store.generation(), &self.store.state);
+        let idx = qc.chunk_index(id)?;
+        let chunk = &self.store.state.chunks[idx];
         let at = crate::chunk::lines::relative(&chunk.line_map, line)?;
         crate::chunk::lines::content_lines(&chunk.content)
             .get(at)
@@ -1286,7 +1303,20 @@ impl Engine {
     }
 
     pub fn find_definition(&self, name: &str) -> Value {
-        let defs = self.definition_rows(name);
+        self.find_definition_with(name, &DefOptions::default())
+    }
+
+    pub fn find_definition_with(&self, name: &str, opts: &DefOptions) -> Value {
+        let mut defs = self.definition_rows(name);
+        if opts.include_tests == Some(false) {
+            defs.retain(|row| !row_is_cfg_test(row));
+        }
+        if let Some(gate) = opts.cfg_gate.as_deref().filter(|g| !g.trim().is_empty()) {
+            defs.retain(|row| row_matches_cfg_gate(row, gate));
+        }
+        if let Some(kind) = opts.kind_filter.as_deref().filter(|k| !k.trim().is_empty()) {
+            defs.retain(|row| row_matches_kind_filter(row, "definition", kind));
+        }
         let count = defs.len() as i64;
         Value::object(vec![
             ("symbol", Value::string(name)),
@@ -1380,6 +1410,44 @@ impl Engine {
         value
     }
 
+    /// `impact_radius_dir` with optional Rust `#[cfg(test)]` / `#[cfg(...)]` filters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn impact_radius_filtered(
+        &self,
+        symbol: &str,
+        document_path: Option<&str>,
+        chunk_id: Option<&str>,
+        depth: usize,
+        summary_mode: bool,
+        named_in: Option<bool>,
+        direction: &str,
+        include_tests: Option<bool>,
+        cfg_gate: Option<&str>,
+    ) -> Value {
+        let mut value = self.impact_core_filtered(
+            symbol,
+            document_path,
+            chunk_id,
+            depth,
+            summary_mode,
+            direction,
+            include_tests,
+            cfg_gate,
+        );
+        if crate::store::field_of(&value, "error").is_some() {
+            return value;
+        }
+        let by_symbol = chunk_id.is_none_or(str::is_empty);
+        if by_symbol {
+            if let (Some(named), Value::Object(pairs)) =
+                (self.named_in_for(symbol, named_in), &mut value)
+            {
+                pairs.push(("named_in".to_string(), named));
+            }
+        }
+        value
+    }
+
     fn impact_core(
         &self,
         symbol: &str,
@@ -1388,6 +1456,30 @@ impl Engine {
         depth: usize,
         summary_mode: bool,
         direction: &str,
+    ) -> Value {
+        self.impact_core_filtered(
+            symbol,
+            document_path,
+            chunk_id,
+            depth,
+            summary_mode,
+            direction,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn impact_core_filtered(
+        &self,
+        symbol: &str,
+        document_path: Option<&str>,
+        chunk_id: Option<&str>,
+        depth: usize,
+        summary_mode: bool,
+        direction: &str,
+        include_tests: Option<bool>,
+        cfg_gate: Option<&str>,
     ) -> Value {
         let direction = if direction.is_empty() {
             "dependents"
@@ -1402,19 +1494,19 @@ impl Engine {
                 )),
             )]);
         }
+        let mut qc = self.query_cache.borrow_mut();
+        qc.ensure(self.store.generation(), &self.store.state);
         let mut seeds: Vec<String> = Vec::new();
         let origin = if let Some(id) = chunk_id.filter(|id| !id.is_empty()) {
             seeds.push(id.to_string());
             id.to_string()
         } else if !symbol.is_empty() {
-            seeds.extend(
-                self.store
-                    .state
-                    .symbols
-                    .iter()
-                    .filter(|sym| sym.name == symbol && sym.role == "definition")
-                    .map(|sym| sym.chunk_id.clone()),
-            );
+            for &idx in qc.symbol_indices(symbol) {
+                let sym = &self.store.state.symbols[idx];
+                if sym.role == "definition" {
+                    seeds.push(sym.chunk_id.clone());
+                }
+            }
             symbol.to_string()
         } else if let Some(path) = document_path.filter(|path| !path.is_empty()) {
             let path = self.doc_path(path);
@@ -1443,11 +1535,7 @@ impl Engine {
                 ("chunks", Value::Array(Vec::new())),
             ]);
         }
-        // One breadth-first walk along one direction: chunk id -> fewest
-        // hops from a seed. `both` is the union of the two walks (each chunk
-        // at its nearer distance), not a walk that may turn around midway:
-        // that one reached the dependents of a dependency, which neither
-        // question asks about.
+        // O(V + E_reached) BFS using warm `QueryCache` edge adjacency maps.
         let walk = |dependents: bool| -> HashMap<String, usize> {
             let mut queue: VecDeque<(String, usize)> =
                 seeds.iter().map(|id| (id.clone(), 0usize)).collect();
@@ -1457,13 +1545,19 @@ impl Engine {
                     continue;
                 }
                 if hop < depth {
-                    for edge in &self.store.state.edges {
-                        if dependents && edge.target == id {
-                            queue.push_back((edge.source.clone(), hop + 1));
-                        }
-                        if !dependents && edge.source == id {
-                            queue.push_back((edge.target.clone(), hop + 1));
-                        }
+                    let edge_idxs = if dependents {
+                        qc.incoming_edges(&id)
+                    } else {
+                        qc.outgoing_edges(&id)
+                    };
+                    for &eidx in edge_idxs {
+                        let edge = &self.store.state.edges[eidx];
+                        let next = if dependents {
+                            &edge.source
+                        } else {
+                            &edge.target
+                        };
+                        queue.push_back((next.clone(), hop + 1));
                     }
                 }
                 reached.insert(id, hop);
@@ -1483,15 +1577,41 @@ impl Engine {
         }
         let mut reached: Vec<(String, usize)> = reached.into_iter().collect();
         reached.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
+        // Pre-compute chunk test/gate flags only when caller requests filtering.
+        let want_filter =
+            include_tests == Some(false) || cfg_gate.is_some_and(|g| !g.trim().is_empty());
         let mut by_file: HashMap<String, (i64, usize, usize)> = HashMap::new();
         let mut depth_counts: HashMap<usize, i64> = HashMap::new();
         for (id, hop) in reached {
             if hop == 0 {
                 continue;
             }
-            let Some(path) = chunk_path(&self.store.state, &id) else {
+            let Some(cidx) = qc.chunk_index(&id) else {
                 continue;
             };
+            let path = self.store.state.chunks[cidx].path.clone();
+            if want_filter {
+                let chunk_syms: Vec<&crate::store::Symbol> = self
+                    .store
+                    .state
+                    .symbols
+                    .iter()
+                    .filter(|s| s.chunk_id == id)
+                    .collect();
+                if include_tests == Some(false)
+                    && !chunk_syms.is_empty()
+                    && chunk_syms.iter().all(|s| s.cfg_test)
+                {
+                    continue;
+                }
+                if let Some(gate) = cfg_gate.filter(|g| !g.trim().is_empty()) {
+                    if !chunk_syms.iter().any(|s| {
+                        crate::symbols::rust_precision::matches_cfg_gate(&s.cfg_gates, gate)
+                    }) {
+                        continue;
+                    }
+                }
+            }
             let entry = by_file.entry(path).or_insert((0, hop, hop));
             entry.0 += 1;
             entry.1 = entry.1.min(hop);
@@ -1825,8 +1945,9 @@ impl Engine {
         let mut unchanged = Vec::new();
         let mut changed = Vec::new();
         let mut new_rows = Vec::new();
-        for path in paths {
-            let path = self.doc_path(path);
+        for raw_path in paths {
+            crate::root::validate_path_within_root(&self.cwd, raw_path)?;
+            let path = self.doc_path(raw_path);
             let abs = self.cwd.join(&path);
             if !abs.is_file() {
                 continue;
@@ -2141,6 +2262,17 @@ impl Engine {
         only: &[String],
         agent: &str,
     ) -> Result<Value, String> {
+        crate::root::validate_safe_filename_token(session, "session_id")?;
+        let pairs = match kv {
+            Value::Object(pairs) => pairs.clone(),
+            _ => Vec::new(),
+        };
+        for (chunk_id, _) in &pairs {
+            if !only.is_empty() && !only.iter().any(|id| id == chunk_id) {
+                continue;
+            }
+            crate::root::validate_safe_filename_token(chunk_id, "chunk_id")?;
+        }
         let slot = self.session_mut(session);
         if !agent.is_empty() {
             slot.agent = agent.to_string();
@@ -2148,10 +2280,6 @@ impl Engine {
         let turn_number = slot.turn;
         let mut saved = 0i64;
         let mut added = 0i64;
-        let pairs = match kv {
-            Value::Object(pairs) => pairs.clone(),
-            _ => Vec::new(),
-        };
         for (chunk_id, data) in pairs {
             if !only.is_empty() && !only.iter().any(|id| id == &chunk_id) {
                 continue;
@@ -2175,7 +2303,7 @@ impl Engine {
                 &chunk_id,
                 turn_number,
                 encoded.as_bytes(),
-            );
+            )?;
             if let Some(slot) = self
                 .store
                 .state
@@ -2482,12 +2610,13 @@ impl Engine {
     }
 
     fn definition_rows(&self, name: &str) -> Vec<Value> {
-        let mut defs: Vec<_> = self
-            .store
-            .state
-            .symbols
+        let mut qc = self.query_cache.borrow_mut();
+        qc.ensure(self.store.generation(), &self.store.state);
+        let mut defs: Vec<&crate::store::Symbol> = qc
+            .symbol_indices(name)
             .iter()
-            .filter(|sym| sym.name == name && sym.role == "definition")
+            .map(|&idx| &self.store.state.symbols[idx])
+            .filter(|sym| sym.role == "definition")
             .collect();
         defs.sort_by(|left, right| left.path.cmp(&right.path).then(left.line.cmp(&right.line)));
         let mut by_doc: Vec<(String, Vec<&crate::store::Symbol>)> = Vec::new();
@@ -2502,12 +2631,9 @@ impl Engine {
         for (_, group) in by_doc {
             let shadowed = group.len() > 1;
             for (index, sym) in group.iter().enumerate() {
-                let chunk = self
-                    .store
-                    .state
-                    .chunks
-                    .iter()
-                    .find(|chunk| chunk.id == sym.chunk_id);
+                let chunk = qc
+                    .chunk_index(&sym.chunk_id)
+                    .map(|idx| &self.store.state.chunks[idx]);
                 let dynamic = sym.chunk_id.starts_with("runtime:");
                 let content = chunk.map(|chunk| chunk.content.clone()).unwrap_or_else(|| {
                     if dynamic {
@@ -2534,6 +2660,18 @@ impl Engine {
                     if let Some(owner) = &sym.container {
                         row.push(("owner".to_string(), Value::string(owner)));
                     }
+                }
+                if let Some(ik) = &sym.item_kind {
+                    row.push(("item_kind".to_string(), Value::string(ik)));
+                }
+                if sym.cfg_test {
+                    row.push(("cfg_test".to_string(), Value::Bool(true)));
+                }
+                if !sym.cfg_gates.is_empty() {
+                    row.push((
+                        "cfg_gates".to_string(),
+                        Value::Array(sym.cfg_gates.iter().cloned().map(Value::String).collect()),
+                    ));
                 }
                 if shadowed {
                     row.push((
@@ -2570,6 +2708,8 @@ impl Engine {
     }
 
     pub(super) fn reference_rows(&self, name: &str, definitions: bool) -> Vec<Value> {
+        let mut qc = self.query_cache.borrow_mut();
+        qc.ensure(self.store.generation(), &self.store.state);
         let role = if definitions {
             "definition"
         } else {
@@ -2604,28 +2744,23 @@ impl Engine {
                     ("dynamic", Value::Bool(true)),
                 ])
             });
-        self.store
-            .state
-            .symbols
+        qc.symbol_indices(name)
             .iter()
+            .map(|&idx| &self.store.state.symbols[idx])
             .filter(|sym| {
-                sym.name == name
-                    && if definitions {
-                        sym.role == "definition"
-                    } else {
-                        sym.role == "reference"
-                    }
+                if definitions {
+                    sym.role == "definition"
+                } else {
+                    sym.role == "reference"
+                }
             })
             .map(|sym| {
-                let chunk = self
-                    .store
-                    .state
-                    .chunks
-                    .iter()
-                    .find(|chunk| chunk.id == sym.chunk_id);
+                let chunk = qc
+                    .chunk_index(&sym.chunk_id)
+                    .map(|idx| &self.store.state.chunks[idx]);
                 let dynamic = sym.chunk_id.starts_with("runtime:");
                 let preview = chunk
-                    .map(|chunk| chunk.content.chars().take(200).collect::<String>())
+                    .map(|chunk| crate::mcp::redact::redact_preview(&chunk.content, 200, ""))
                     .unwrap_or_else(|| {
                         if dynamic {
                             "[dynamic/runtime symbol - no static chunk content]".to_string()
@@ -2642,11 +2777,27 @@ impl Engine {
                     ("content_preview", Value::string(preview)),
                     ("dynamic", Value::Bool(dynamic)),
                 ];
-                // 2.5: a field says the type that declares it.
+                // 2.5: a field says the type that declares it; impl blocks say their target/trait.
                 if sym.kind == "field" {
                     if let Some(owner) = &sym.container {
                         row.push(("owner", Value::string(owner)));
                     }
+                } else if matches!(sym.kind.as_str(), "trait_impl" | "inherent_impl") {
+                    if let Some(target) = &sym.container {
+                        row.push(("impl_target", Value::string(target)));
+                    }
+                }
+                if let Some(ik) = &sym.item_kind {
+                    row.push(("item_kind", Value::string(ik)));
+                }
+                if sym.cfg_test {
+                    row.push(("cfg_test", Value::Bool(true)));
+                }
+                if !sym.cfg_gates.is_empty() {
+                    row.push((
+                        "cfg_gates",
+                        Value::Array(sym.cfg_gates.iter().cloned().map(Value::String).collect()),
+                    ));
                 }
                 Value::object(row)
             })
@@ -3574,4 +3725,34 @@ fn meta_mtime(meta: &std::fs::Metadata) -> i64 {
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|duration| duration.as_nanos() as i64)
         .unwrap_or(0)
+}
+
+pub(super) fn row_is_cfg_test(row: &Value) -> bool {
+    matches!(
+        crate::store::field_of(row, "cfg_test"),
+        Some(Value::Bool(true))
+    )
+}
+
+pub(super) fn row_matches_cfg_gate(row: &Value, gate: &str) -> bool {
+    let Some(Value::Array(items)) = crate::store::field_of(row, "cfg_gates") else {
+        return false;
+    };
+    let gates: Vec<String> = items
+        .iter()
+        .filter_map(|item| match item {
+            Value::String(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    crate::symbols::rust_precision::matches_cfg_gate(&gates, gate)
+}
+
+pub(super) fn row_matches_kind_filter(row: &Value, role: &str, filter: &str) -> bool {
+    let kind = crate::store::string_field(row, "kind");
+    let item_kind = match crate::store::field_of(row, "item_kind") {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
+        _ => None,
+    };
+    crate::symbols::rust_precision::matches_kind_filter(role, &kind, item_kind, filter)
 }

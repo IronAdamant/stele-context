@@ -198,12 +198,15 @@ fn validate(base: &Engine, worktree: &str) -> Result<PathBuf, String> {
             "worktree_root must be an absolute path, got '{worktree}'. Pass the worktree's absolute path, or omit it to query the main index."
         ));
     }
+    crate::root::validate_safe_file_path(given)?;
+    crate::velum::root::validate_root_path(given, false).map_err(|e| e.to_string())?;
     if !given.is_dir() {
         return Err(format!(
             "worktree_root '{worktree}' does not exist or is not a directory. Pass an existing checkout (git worktree list), or omit it to query the main index."
         ));
     }
     let given = crate::root::resolved(given);
+    crate::velum::root::validate_root_path(&given, false).map_err(|e| e.to_string())?;
     let tree_root = crate::root::detect_project_root(&given).unwrap_or_else(|| given.clone());
     let base_cwd = crate::root::resolved(&base.cwd);
     let base_root = crate::root::detect_project_root(&base_cwd).unwrap_or_else(|| base_cwd.clone());
@@ -211,12 +214,19 @@ fn validate(base: &Engine, worktree: &str) -> Result<PathBuf, String> {
     let tree_git = crate::root::git_common_dir(&tree_root);
     let same_repo =
         matches!((&base_git, &tree_git), (Some(left), Some(right)) if same_path(left, right));
-    if !same_repo && given.starts_with(&base_cwd) {
+    if !same_repo && crate::root::path_is_within(&base_cwd, &given) {
         return Ok(base_cwd);
     }
     match (&base_git, &tree_git) {
         (Some(left), Some(right)) if same_path(left, right) => {}
-        (None, None) => {}
+        (None, None) => {
+            if !same_path(&given, &base_cwd) {
+                return Err(format!(
+                    "worktree_root '{worktree}' is outside this non-git project ('{}'). Pass a path inside the project or omit worktree_root.",
+                    base_cwd.display()
+                ));
+            }
+        }
         (Some(left), right) => {
             let found = right
                 .as_ref()
@@ -315,6 +325,7 @@ impl Slot {
             hnsw: std::cell::RefCell::new(crate::search::Hnsw::new()),
             hnsw_ready: std::cell::Cell::new(false),
             graph_cache: std::cell::Cell::new(None),
+            query_cache: std::cell::RefCell::new(super::query_cache::QueryCache::new()),
             chunk_size: base.chunk_size,
             max_chunk_size: base.max_chunk_size,
             respect_gitignore: base.respect_gitignore,

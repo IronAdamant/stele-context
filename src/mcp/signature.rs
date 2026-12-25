@@ -197,6 +197,10 @@ const SIGS: &[Sig] = &[
             ("limit", false, "integer"),
             // 2.4: answer for this git worktree (base index + overlay).
             ("worktree_root", false, "string"),
+            // Rust-native precision filters.
+            ("include_tests", false, "boolean"),
+            ("cfg_gate", false, "string"),
+            ("kind_filter", false, "string"),
         ],
     },
     Sig {
@@ -212,6 +216,10 @@ const SIGS: &[Sig] = &[
             // 2.5: struct fields by owning type, and named_in.
             ("owner", false, "string"),
             ("named_in", false, "boolean"),
+            // Rust-native precision filters.
+            ("include_tests", false, "boolean"),
+            ("cfg_gate", false, "string"),
+            ("kind_filter", false, "string"),
         ],
     },
     Sig {
@@ -337,6 +345,9 @@ const SIGS: &[Sig] = &[
             ("worktree_root", false, "string"),
             // 2.5: files of other languages and strings that name the symbol.
             ("named_in", false, "boolean"),
+            // Rust-native precision filters.
+            ("include_tests", false, "boolean"),
+            ("cfg_gate", false, "string"),
         ],
     },
     Sig {
@@ -623,6 +634,14 @@ pub(crate) fn bind(
     for key in keys {
         if alias == Some(*key) {
             bound.push(if *key == "embedding" { "vector" } else { key });
+            continue;
+        }
+        // Suite-wide shared optional parameters accepted on every MCP tool
+        // (and `wait_ms` on index-backed read lookups).
+        if matches!(*key, "project_root" | "allow_home_root" | "verbose")
+            || (*key == "wait_ms" && super::LOOKUPS.contains(&tool))
+        {
+            bound.push(key);
             continue;
         }
         if row.params.iter().any(|(name, _, _)| name == key) {

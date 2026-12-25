@@ -335,16 +335,28 @@ fn field_rows_are_capped_and_counted() {
     assert!(status.success());
     let mut server = Server::start(&project.root);
     let capped = server.call("find_references", r#"{"symbol":"slot"}"#);
-    assert_eq!(
-        capped.matches(r#""kind":"field_access""#).count(),
-        50,
-        "{capped}"
+    assert!(
+        capped.len() <= 4096,
+        "compact MCP default must stay <= 4 KB, got {} bytes: {capped}",
+        capped.len()
     );
+    let shown_compact = capped.matches(r#""kind":"field_access""#).count();
+    assert!(
+        (1..=50).contains(&shown_compact),
+        "expected compact subset of field_access rows (1..=50), got {shown_compact}: {capped}"
+    );
+    assert!(capped.contains(r#""truncated_count":"#), "{capped}");
     assert!(capped.contains(r#""omitted":10"#), "{capped}");
     assert!(capped.contains(r#""total":60"#), "{capped}");
     assert!(capped.contains(r#""Wide":60"#), "{capped}");
     let full = server.call("find_references", r#"{"symbol":"slot","full":true}"#);
     assert_eq!(full.matches(r#""kind":"field_access""#).count(), 60);
+    let cli_default = project.cli(&["find-references", "slot"]);
+    assert_eq!(
+        cli_default.matches(r#""kind":"field_access""#).count(),
+        50,
+        "{cli_default}"
+    );
     let cli = project.cli(&["find-references", "slot", "--limit", "5"]);
     assert_eq!(cli.matches(r#""kind":"field_access""#).count(), 5, "{cli}");
 }

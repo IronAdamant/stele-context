@@ -6,6 +6,8 @@ use std::fs;
 use std::path::Path;
 
 const MAGIC: &[u8; 4] = b"BM25";
+/// Hard cap on pre-allocated collection capacity from untrusted header counts.
+const MAX_PREALLOC: usize = 65_536;
 
 pub fn save(index: &Bm25, path: &Path, fingerprint: u64) -> Result<(), String> {
     let mut terms: Vec<&String> = index.doc_freqs.keys().collect();
@@ -68,23 +70,39 @@ pub fn load(path: &Path, fingerprint: u64) -> Option<Bm25> {
     let k1 = cursor.f64()?;
     let b = cursor.f64()?;
     let avg_dl = cursor.f64()?;
+    if !k1.is_finite() || !b.is_finite() || !avg_dl.is_finite() {
+        return None;
+    }
+    // Each term record encodes at least a 4-byte length prefix and a 4-byte doc_freq.
     let term_count = cursor.u32()? as usize;
-    let mut terms = Vec::with_capacity(term_count);
-    let mut doc_freqs = HashMap::with_capacity(term_count);
+    if term_count > cursor.remaining() / 8 {
+        return None;
+    }
+    let term_cap = term_count.min(MAX_PREALLOC);
+    let mut terms = Vec::with_capacity(term_cap);
+    let mut doc_freqs = HashMap::with_capacity(term_cap);
     for _ in 0..term_count {
         let term = cursor.string()?;
         let df = cursor.u32()?;
         doc_freqs.insert(term.clone(), df);
         terms.push(term);
     }
+    // Each document record encodes at least a 4-byte id length, 4-byte doc length, and 4-byte pair count.
     let doc_count = cursor.u32()? as usize;
-    let mut doc_lengths = HashMap::with_capacity(doc_count);
-    let mut term_freqs = HashMap::with_capacity(doc_count);
+    if doc_count > cursor.remaining() / 12 {
+        return None;
+    }
+    let doc_cap = doc_count.min(MAX_PREALLOC);
+    let mut doc_lengths = HashMap::with_capacity(doc_cap);
+    let mut term_freqs = HashMap::with_capacity(doc_cap);
     for _ in 0..doc_count {
         let id = cursor.string()?;
         let length = cursor.u32()? as usize;
         let n_pairs = cursor.u32()? as usize;
-        let mut freqs = HashMap::with_capacity(n_pairs);
+        if n_pairs > cursor.remaining() / 8 {
+            return None;
+        }
+        let mut freqs = HashMap::with_capacity(n_pairs.min(MAX_PREALLOC));
         for _ in 0..n_pairs {
             let term = cursor.u32()? as usize;
             let tf = cursor.u32()?;
@@ -113,6 +131,9 @@ struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.at)
+    }
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let end = self.at.checked_add(n)?;
         let slice = self.bytes.get(self.at..end)?;
