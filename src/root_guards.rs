@@ -327,6 +327,10 @@ pub(crate) fn validate_storage_path(path: &Path) -> Result<(), String> {
         if anc.as_os_str().is_empty() || anc.parent().is_none() {
             break;
         }
+        #[cfg(target_os = "macos")]
+        if matches!(anc.to_str(), Some("/tmp" | "/var" | "/etc")) {
+            continue;
+        }
         if is_symlink_or_junction(anc, None) {
             return Err(format!(
                 "unsafe storage_dir '{}': symlink or junction ancestor '{}' rejected",
