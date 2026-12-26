@@ -26,6 +26,7 @@ pub const SKIP_DIRS: &[&str] = &[
     ".svn",
     "__pycache__",
     "node_modules",
+    "target",
     ".venv",
     "venv",
     ".tox",
@@ -292,6 +293,10 @@ impl Walk<'_> {
             }
             if file_type.is_dir() {
                 if ignored(&self.stack, &rel, true) {
+                    continue;
+                }
+                // Never cross into nested standalone `.git` repositories when walking a non-git parent.
+                if !self.canon_root.join(".git").exists() && path.join(".git").is_dir() {
                     continue;
                 }
                 let Some(canon_dir) = crate::root::canonical_within_root(&self.canon_root, &path)

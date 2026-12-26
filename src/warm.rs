@@ -34,6 +34,92 @@ pub struct WarmOptions<'a> {
     pub human: bool,
 }
 
+fn multi_project_container_count(dir: &Path) -> Option<usize> {
+    if dir.ancestors().any(|a| a.join(".git").exists()) {
+        return None;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    let mut git_children = 0usize;
+    let mut project_children = 0usize;
+    for ent in rd.flatten().take(256) {
+        let name = ent.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let child = ent.path();
+        if child.join(".git").exists() {
+            git_children += 1;
+            project_children += 1;
+        } else if [
+            "Cargo.toml",
+            "package.json",
+            "pyproject.toml",
+            "go.mod",
+            "pom.xml",
+        ]
+        .iter()
+        .any(|m| child.join(m).is_file())
+        {
+            project_children += 1;
+        }
+    }
+    if git_children >= 2 || project_children >= 3 {
+        Some(project_children)
+    } else {
+        None
+    }
+}
+
+struct WarmLockGuard(PathBuf);
+impl Drop for WarmLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+const WARM_LOCK_STALE_SECS: u64 = 180;
+
+fn try_acquire_warm_lock(storage: &Path) -> Option<WarmLockGuard> {
+    use std::io::Write;
+    let store_dir = storage.join("store");
+    let _ = std::fs::create_dir_all(&store_dir);
+    let lock = store_dir.join("warm.lock");
+    for attempt in 0..2 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+        {
+            Ok(mut f) => {
+                let _ = writeln!(f, "pid={}", std::process::id());
+                return Some(WarmLockGuard(lock));
+            }
+            Err(_) if attempt == 0 => {
+                let stale = std::fs::metadata(&lock)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age.as_secs() >= WARM_LOCK_STALE_SECS);
+                if stale {
+                    let _ = std::fs::remove_file(&lock);
+                    continue;
+                }
+                return None;
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 /// Execute `stele-context warm` / `--warm`.
 pub fn run(opts: WarmOptions<'_>) -> Response {
     let started = Instant::now();
@@ -55,6 +141,20 @@ pub fn run(opts: WarmOptions<'_>) -> Response {
             );
         }
     };
+
+    if let Some(child_count) = multi_project_container_count(&project) {
+        return Response::failure(
+            "warm",
+            EXIT_ERROR,
+            ErrorBody::new(
+                "container_root",
+                format!(
+                    "project_root looks like a multi-project container ({child_count} child projects); refusing to walk multiple repositories"
+                ),
+                "pass --project-root <child-repo>",
+            ),
+        );
+    }
 
     let config = crate::config::Config::load_at(Some(&project));
     let storage = match crate::root::resolve_storage_dir(opts.storage_flag, &config, Some(&project))
@@ -87,7 +187,20 @@ pub fn run(opts: WarmOptions<'_>) -> Response {
         );
     }
 
+    let Some(warm_lock) = try_acquire_warm_lock(&storage) else {
+        return emit_warm(
+            opts.human,
+            indexing_value(
+                &project,
+                "warm-locked",
+                "another stele-context warm is already running",
+                started.elapsed().as_millis() as i64,
+            ),
+        );
+    };
+
     if opts.background {
+        drop(warm_lock);
         return match spawn_detached_warm(
             &project,
             opts.storage_flag,
@@ -195,6 +308,7 @@ pub fn run(opts: WarmOptions<'_>) -> Response {
             }
             Ok(done) => {
                 drop(engine);
+                drop(warm_lock);
                 let job_id = spawn_detached_warm(
                     &project,
                     opts.storage_flag,
@@ -252,6 +366,7 @@ pub fn run(opts: WarmOptions<'_>) -> Response {
         Ok(val) => {
             if crate::store::field_of(&val, "stopped").is_some() {
                 drop(engine);
+                drop(warm_lock);
                 let next_id = spawn_detached_warm(
                     &project,
                     opts.storage_flag,

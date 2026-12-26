@@ -344,7 +344,7 @@ fn judge(counts: &Counts, project: &Path, hints: &Hints, now: f64) -> Ready {
         let behind = match &counts.head {
             Some(built) if built != head => {
                 behind_commits = crate::engine::fresh::commits_between(project, built, head)
-                    .map(|(_, ahead)| ahead as i64);
+                    .map(|(left, right)| if right > 0 { right as i64 } else { left as i64 });
                 let count = behind_commits
                     .map(|n| format!(" ({n} commit{} behind)", if n == 1 { "" } else { "s" }))
                     .unwrap_or_default();
