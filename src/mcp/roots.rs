@@ -484,11 +484,7 @@ mod tests {
 
     #[test]
     fn resolve_call_root_refuses_home_unless_overridden() {
-        let home = PathBuf::from(if cfg!(windows) {
-            r"C:\Users\miko5"
-        } else {
-            "/home/miko5"
-        });
+        let home = crate::root::home_dir().expect("USERPROFILE/HOME must be set");
         let err = resolve_call_root(&Value::object(vec![]), &home).unwrap_err();
         assert!(err.contains("refusing home directory"), "{err}");
 
